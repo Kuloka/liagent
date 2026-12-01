@@ -1,4 +1,4 @@
-﻿<p align="center"><img src="logo.svg" width="128" alt="liagent logo"></p>
+﻿<p align="center"><img src="banner.svg" alt="liagent — terminal AI agent for Raspberry Pi cyberdecks" width="100%"></p>
 
 # liagent
 
