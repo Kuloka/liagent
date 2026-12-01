@@ -110,6 +110,7 @@ PT_STYLE = Style.from_dict({
     "boxtitle": f"fg:{AMBER} bold",
     "body": "fg:#e4e4e4",
     "sel": f"fg:{PINK} bold",
+    "group": f"fg:{VIOLET} bold",
     "opt": "fg:#bcbcbc",
     "hint": "fg:#6c6c6c",
     "completion-menu": "bg:#16121f fg:#bcbcbc",
@@ -266,6 +267,153 @@ def choose(options, title=None, body=None, start=0, hint="↑↓ move · enter s
     app = Application(
         layout=Layout(Window(FormattedTextControl(render, show_cursor=False), wrap_lines=True,
                              dont_extend_height=True)),
+        key_bindings=kb, style=PT_STYLE, full_screen=False, erase_when_done=True,
+    )
+    return app.run()
+
+
+TYPE_MODEL = "__type__"
+
+
+def choose_model(ids, current, title="Model"):
+    """Folder-style picker for long model lists: 'vendor/model' ids grouped by vendor,
+    type to search, scrolls inside the terminal. Returns a model id, TYPE_MODEL, or None."""
+    flush_input()
+    groups, loose = {}, []
+    for m in ids:
+        if "/" in m:
+            groups.setdefault(m.split("/", 1)[0], []).append(m)
+        else:
+            loose.append(m)
+    st = {"cur": 0, "top": 0, "q": "", "open": set()}
+    if "/" in current:
+        st["open"].add(current.split("/", 1)[0])
+
+    def rows():
+        q = st["q"].lower()
+        out = [] if q else [("type", None, "✎ type a model name…")]
+        out += [("model", m, m) for m in loose if q in m.lower()]
+        for g in sorted(groups, key=str.lower):
+            items = [m for m in groups[g] if q in m.lower()]
+            if not items:
+                continue
+            is_open = bool(q) or g in st["open"]
+            out.append(("group", g, f"{'▾' if is_open else '▸'} {g}  ({len(items)})"))
+            if is_open:
+                out += [("model", m, "    " + m.split("/", 1)[1]) for m in items]
+        return out
+
+    r0 = rows()
+    st["cur"] = next((i for i, r in enumerate(r0) if r[0] == "model" and r[1] == current), 0)
+
+    def clamp():
+        n = len(rows())
+        st["cur"] = max(0, min(st["cur"], n - 1))
+
+    def visible():
+        return max(5, shutil.get_terminal_size().lines - 7)
+
+    kb = KeyBindings()
+
+    @kb.add("up")
+    def _up(e):
+        st["cur"] -= 1
+        clamp()
+
+    @kb.add("down")
+    def _down(e):
+        st["cur"] += 1
+        clamp()
+
+    @kb.add("pageup")
+    def _pgup(e):
+        st["cur"] -= visible()
+        clamp()
+
+    @kb.add("pagedown")
+    def _pgdn(e):
+        st["cur"] += visible()
+        clamp()
+
+    @kb.add("right")
+    def _open(e):
+        kind, val, _ = rows()[st["cur"]]
+        if kind == "group":
+            st["open"].add(val)
+
+    @kb.add("left")
+    def _close(e):
+        rs = rows()
+        kind, val, _ = rs[st["cur"]]
+        g = val if kind == "group" else (val.split("/", 1)[0] if kind == "model" and val and "/" in val else None)
+        if g and not st["q"]:
+            st["open"].discard(g)
+            st["cur"] = next(i for i, r in enumerate(rows()) if r[0] == "group" and r[1] == g)
+
+    @kb.add("enter")
+    def _enter(e):
+        kind, val, _ = rows()[st["cur"]]
+        if kind == "group":
+            st["open"] ^= {val}
+        elif kind == "type":
+            e.app.exit(result=TYPE_MODEL)
+        else:
+            e.app.exit(result=val)
+
+    @kb.add("backspace")
+    def _bs(e):
+        st["q"] = st["q"][:-1]
+        clamp()
+
+    @kb.add("escape", eager=True)
+    def _esc(e):
+        if st["q"]:
+            st["q"] = ""
+            clamp()
+        else:
+            e.app.exit(result=None)
+
+    @kb.add("c-c")
+    def _cancel(e):
+        e.app.exit(result=None)
+
+    @kb.add("<any>")
+    def _type(e):
+        ch = e.data
+        if len(ch) == 1 and ch.isprintable():
+            st["q"] += ch
+            st["cur"] = next((i for i, r in enumerate(rows()) if r[0] == "model"), 0)
+
+    def render():
+        rs, vis = rows(), visible()
+        if st["cur"] < st["top"]:
+            st["top"] = st["cur"]
+        elif st["cur"] >= st["top"] + vis:
+            st["top"] = st["cur"] - vis + 1
+        st["top"] = max(0, min(st["top"], max(0, len(rs) - vis)))
+        out = [("class:box", "╭─ "), ("class:boxtitle", title), ("", "\n")]
+        if st["q"]:
+            out += [("class:box", "│ "), ("class:sel", f"search: {st['q']}"), ("class:hint", "▏"), ("", "\n")]
+        out += [("class:box", "╰─"), ("", "\n")]
+        if st["top"] > 0:
+            out.append(("class:hint", f"     ↑ {st['top']} more\n"))
+        for i in range(st["top"], min(len(rs), st["top"] + vis)):
+            kind, val, label = rs[i]
+            mark = " ●" if kind == "model" and val == current else ""
+            if i == st["cur"]:
+                out.append(("class:sel", f" ❯ {label}{mark}\n"))
+            else:
+                out.append(("class:group" if kind == "group" else "class:opt", f"   {label}{mark}\n"))
+        if not rs:
+            out.append(("class:hint", "   nothing matches\n"))
+        below = len(rs) - st["top"] - vis
+        if below > 0:
+            out.append(("class:hint", f"     ↓ {below} more\n"))
+        out.append(("class:hint", "   ↑↓ move · → open · ← close · enter select · type to search · esc"))
+        return out
+
+    app = Application(
+        layout=Layout(Window(FormattedTextControl(render, show_cursor=False), dont_extend_height=True)),
         key_bindings=kb, style=PT_STYLE, full_screen=False, erase_when_done=True,
     )
     return app.run()
@@ -1578,13 +1726,10 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             tool_out(f"could not fetch model list: {str(e)[:120] or type(e).__name__}", style=AMBER)
         skip = ("whisper", "tts", "guard", "playai", "orpheus", "embed", "distil", "image", "audio", "moderation")
         ids = [i for i in ids if not any(s in i.lower() for s in skip)] or ids
-        typed = "✎ type a model name…"
-        opts = [typed] + ids
-        c = choose(opts, title=f"Model · {self.provider}",
-                   start=opts.index(self.model) if self.model in ids else (1 if ids else 0))
+        c = choose_model(ids, self.model, title=f"Model · {self.provider}")
         if c is None:
             return
-        name = text_input("model name", default=self.cfg["models"].get(self.provider, "")) if c == 0 else opts[c]
+        name = text_input("model name", default=self.cfg["models"].get(self.provider, "")) if c == TYPE_MODEL else c
         if name:
             self.cfg["models"][self.provider] = name
             save_config(self.cfg)
