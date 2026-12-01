@@ -27,6 +27,26 @@ if [ "$ARCH" = "aarch64" ] && [ "${LIAGENT_NO_PIPER:-0}" != "1" ]; then
   "$DIR/.venv/bin/pip" install -q -r "$DIR/requirements-voice.txt" || echo "   piper failed - espeak-ng voice is used instead"
 fi
 
+if [ -f "$DIR/groq.key" ]; then
+  # key shipped by pack_pi.py: store it in the config (owner-only) and delete the file
+  mkdir -p "$HOME/.config/deck-agent"
+  "$DIR/.venv/bin/python" - "$DIR/groq.key" "$HOME/.config/deck-agent/config.json" <<'PY'
+import json, os, sys
+key, path = open(sys.argv[1]).read().strip(), sys.argv[2]
+try:
+    cfg = json.load(open(path))
+except (OSError, ValueError):
+    cfg = {}
+cfg.setdefault("keys", {})["groq"] = key
+cfg.setdefault("provider", "groq")
+with open(path, "w") as f:
+    json.dump(cfg, f, indent=2)
+os.chmod(path, 0o600)
+PY
+  rm -f "$DIR/groq.key"
+  echo ">> Groq key imported"
+fi
+
 echo ">> command 'liagent'"
 mkdir -p "$HOME/.local/bin"
 cat > "$HOME/.local/bin/liagent" <<EOS
@@ -41,6 +61,6 @@ if ! echo "$PATH" | grep -q "$HOME/.local/bin"; then
 fi
 
 echo
-echo "Done! Set your key:  liagent --key"
-echo "Run:                 liagent"
-echo "Test voice without a mic:  /talk ~/deck-agent/samples/en_cpu_temp.wav"
+echo "Done! Run:  liagent"
+[ -f "$HOME/.config/deck-agent/config.json" ] || echo "Set your key first:  liagent --key"
+echo "Test voice without a mic:  /talk $DIR/samples/en_cpu_temp.wav"

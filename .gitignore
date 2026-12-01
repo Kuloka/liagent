@@ -5,3 +5,5 @@ __pycache__/
 liagent.cmd
 config.json
 .env
+groq.key
+*.tar.gz
