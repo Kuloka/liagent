@@ -1,0 +1,4 @@
+openai>=1.40
+rich>=13
+prompt_toolkit>=3
+psutil>=5.9
