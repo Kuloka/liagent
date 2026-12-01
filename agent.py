@@ -38,7 +38,7 @@ from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
 from prompt_toolkit.layout import Layout, Window
 from prompt_toolkit.layout.controls import FormattedTextControl
-from prompt_toolkit.styles import Style
+from prompt_toolkit.styles import DynamicStyle, Style
 from rich import box
 from rich.console import Console
 from rich.live import Live
@@ -94,30 +94,59 @@ MAX_TOOL_OUTPUT = 6000     # chars of tool output sent back to the model
 SHELL_TIMEOUT = 90         # seconds
 
 # ── palette ──
-PINK, VIOLET, CYAN, AMBER = "#ff4fd8", "#b388ff", "#00e5ff", "#ffb000"
+THEMES = {  # accent: prompt/selection · accent2: secondary · glow: spinner/logo end · warn: permission boxes
+    "ember":  {"accent": "#ff6a1a", "accent2": "#ffb347", "glow": "#ff2e2e", "warn": "#ffd23f",
+               "border": "#6b2d0f", "menu": "#4a1f0a", "about": "orange fire (default)"},
+    "matrix": {"accent": "#39ff14", "accent2": "#8dff9e", "glow": "#00a83e", "warn": "#e6ff4d",
+               "border": "#145c24", "menu": "#0f3d1a", "about": "green phosphor"},
+    "amber":  {"accent": "#ffb000", "accent2": "#ffd27a", "glow": "#ff7b00", "warn": "#fff1a8",
+               "border": "#5c3d00", "menu": "#4d3300", "about": "retro CRT terminal"},
+    "ice":    {"accent": "#4cc9f0", "accent2": "#a0e9ff", "glow": "#4361ee", "warn": "#ffd166",
+               "border": "#1d3557", "menu": "#16324f", "about": "cold blue"},
+    "blood":  {"accent": "#e0001b", "accent2": "#ff6b6b", "glow": "#7a0010", "warn": "#ffb000",
+               "border": "#4d0009", "menu": "#3d0008", "about": "dark red"},
+    "mono":   {"accent": "#ffffff", "accent2": "#bdbdbd", "glow": "#7a7a7a", "warn": "#ffd166",
+               "border": "#444444", "menu": "#333333", "about": "black & white"},
+    "neon":   {"accent": "#ff4fd8", "accent2": "#b388ff", "glow": "#00e5ff", "warn": "#ffb000",
+               "border": "#5a2d82", "menu": "#3a1f5d", "about": "pink / violet / cyan"},
+}
 DIM, FAINT = "grey58", "grey39"
-
 console = Console(highlight=False)
+ACCENT = ACCENT2 = GLOW = WARN = BORDER = MENU_BG = ""
+PT_STYLE = None
+THEME = "ember"
 
-PT_STYLE = Style.from_dict({
-    "prompt": f"fg:{PINK} bold",
-    "bottom-toolbar": f"noreverse fg:#6c6c6c",
-    "bottom-toolbar.accent": f"noreverse fg:{VIOLET}",
-    "bottom-toolbar.warn": f"noreverse fg:{AMBER} bold",
-    "rec": "fg:#ff3b5c bold",
-    "meter": f"fg:{PINK}",
-    "box": f"fg:{AMBER}",
-    "boxtitle": f"fg:{AMBER} bold",
-    "body": "fg:#e4e4e4",
-    "sel": f"fg:{PINK} bold",
-    "group": f"fg:{VIOLET} bold",
-    "opt": "fg:#bcbcbc",
-    "hint": "fg:#6c6c6c",
-    "completion-menu": "bg:#16121f fg:#bcbcbc",
-    "completion-menu.completion.current": f"bg:#3a1f5d fg:#ffffff bold",
-    "completion-menu.meta.completion": "bg:#16121f fg:#6c6c6c",
-    "completion-menu.meta.completion.current": "bg:#3a1f5d fg:#d0d0d0",
-})
+
+def apply_theme(name):
+    """Recolor everything; prompt_toolkit picks it up live through STYLE (a DynamicStyle)."""
+    global ACCENT, ACCENT2, GLOW, WARN, BORDER, MENU_BG, PT_STYLE, THEME
+    THEME = name if name in THEMES else "ember"
+    t = THEMES[THEME]
+    ACCENT, ACCENT2, GLOW, WARN, BORDER, MENU_BG = (t["accent"], t["accent2"], t["glow"], t["warn"],
+                                                    t["border"], t["menu"])
+    PT_STYLE = Style.from_dict({
+        "prompt": f"fg:{ACCENT} bold",
+        "bottom-toolbar": "noreverse fg:#6c6c6c",
+        "bottom-toolbar.accent": f"noreverse fg:{ACCENT2}",
+        "bottom-toolbar.warn": f"noreverse fg:{WARN} bold",
+        "rec": "fg:#ff3b3b bold",
+        "meter": f"fg:{ACCENT}",
+        "box": f"fg:{WARN}",
+        "boxtitle": f"fg:{WARN} bold",
+        "body": "fg:#e4e4e4",
+        "sel": f"fg:{ACCENT} bold",
+        "group": f"fg:{ACCENT2} bold",
+        "opt": "fg:#bcbcbc",
+        "hint": "fg:#6c6c6c",
+        "completion-menu": "bg:#141414 fg:#bcbcbc",
+        "completion-menu.completion.current": f"bg:{MENU_BG} fg:#ffffff bold",
+        "completion-menu.meta.completion": "bg:#141414 fg:#6c6c6c",
+        "completion-menu.meta.completion.current": f"bg:{MENU_BG} fg:#d0d0d0",
+    })
+
+
+apply_theme("ember")
+STYLE = DynamicStyle(lambda: PT_STYLE)
 
 _GLYPHS = {"L": ("█  ", "█▄▄"), "I": ("█", "█"), "A": ("▄▀█", "█▀█"), "G": ("█▀▀", "█▄█"),
            "E": ("█▀▀", "██▄"), "N": ("█▄ █", "█ ▀█"), "T": ("▀█▀", " █ ")}
@@ -137,6 +166,7 @@ COMMANDS = {
     "/speak": "read replies aloud on/off",
     "/learn": "quiz + your command cheatsheet",
     "/undo": "revert the last file change",
+    "/theme": "change colors",
     "/status": "system status",
     "/clear": "new conversation",
     "/yolo": "toggle auto-approve",
@@ -154,7 +184,8 @@ def blend(c1, c2, t):
     return "#" + "".join(f"{round(x + (y - x) * t):02x}" for x, y in zip(a, b))
 
 
-def gradient(s, c1=PINK, c2=CYAN):
+def gradient(s, c1=None, c2=None):
+    c1, c2 = c1 or ACCENT, c2 or GLOW
     out = Text()
     n = max(len(s) - 1, 1)
     for i, ch in enumerate(s):
@@ -178,13 +209,13 @@ class Thinking:
     def __rich__(self):
         t = time.monotonic() - self.t0
         glyph = self.FRAMES[int(t * 9) % len(self.FRAMES)]
-        color = blend(PINK, CYAN, (1 + math.sin(t * 3)) / 2)
+        color = blend(ACCENT, GLOW, (1 + math.sin(t * 3)) / 2)
         lab = Text()
         hl = (t * 18) % (len(self.label) + 12) - 6
         for i, ch in enumerate(self.label):
             d = abs(i - hl)
-            lab.append(ch, style="bold white" if d < 1.2 else f"bold {color}" if d < 3.5 else PINK)
-        return Text.assemble((glyph, f"bold {color}"), " ", lab, ("…", PINK),
+            lab.append(ch, style="bold white" if d < 1.2 else f"bold {color}" if d < 3.5 else ACCENT)
+        return Text.assemble((glyph, f"bold {color}"), " ", lab, ("…", ACCENT),
                              (f"  ({int(t)}s · ctrl+c to stop)", FAINT))
 
     def __enter__(self):
@@ -216,7 +247,7 @@ def flush_input():
         pass
 
 
-def choose(options, title=None, body=None, start=0, hint="↑↓ move · enter select · esc cancel"):
+def choose(options, title=None, body=None, start=0, hint="↑↓ move · enter select · esc cancel", on_move=None):
     """Inline arrow-key picker. Returns the chosen index, or None on esc / ctrl+c."""
     flush_input()
     state = {"i": max(0, min(start, len(options) - 1))}
@@ -226,11 +257,15 @@ def choose(options, title=None, body=None, start=0, hint="↑↓ move · enter s
     @kb.add("s-tab")
     def _up(e):
         state["i"] = (state["i"] - 1) % len(options)
+        if on_move:
+            on_move(state["i"])
 
     @kb.add("down")
     @kb.add("tab")
     def _down(e):
         state["i"] = (state["i"] + 1) % len(options)
+        if on_move:
+            on_move(state["i"])
 
     @kb.add("enter")
     def _ok(e):
@@ -267,7 +302,7 @@ def choose(options, title=None, body=None, start=0, hint="↑↓ move · enter s
     app = Application(
         layout=Layout(Window(FormattedTextControl(render, show_cursor=False), wrap_lines=True,
                              dont_extend_height=True)),
-        key_bindings=kb, style=PT_STYLE, full_screen=False, erase_when_done=True,
+        key_bindings=kb, style=STYLE, full_screen=False, erase_when_done=True,
     )
     return app.run()
 
@@ -414,7 +449,7 @@ def choose_model(ids, current, title="Model"):
 
     app = Application(
         layout=Layout(Window(FormattedTextControl(render, show_cursor=False), dont_extend_height=True)),
-        key_bindings=kb, style=PT_STYLE, full_screen=False, erase_when_done=True,
+        key_bindings=kb, style=STYLE, full_screen=False, erase_when_done=True,
     )
     return app.run()
 
@@ -426,11 +461,12 @@ def say(text):
     g = Table.grid(padding=(0, 1))
     g.add_column(width=1, no_wrap=True)
     g.add_column()
-    g.add_row(Text("◆", style=PINK), Markdown(text))
+    g.add_row(Text("◆", style=ACCENT), Markdown(text))
     console.print(g)
 
 
-def tool_line(name, arg="", mark="◇", style=CYAN):
+def tool_line(name, arg="", mark="◇", style=None):
+    style = style or GLOW
     console.print(Text.assemble((f"{mark} ", style), (name, "bold"), (f"  {arg}" if arg else "", "grey70")))
 
 
@@ -476,7 +512,7 @@ def text_input(label, default="", password=False):
     """One-line input field. Returns the text, or None on ctrl+c / ctrl+d."""
     flush_input()
     try:
-        return PromptSession(style=PT_STYLE).prompt(
+        return PromptSession(style=STYLE).prompt(
             [("class:prompt", f"  {label} › ")], default=default, is_password=password).strip()
     except (EOFError, KeyboardInterrupt):
         return None
@@ -489,10 +525,10 @@ def prompt_key(cfg, provider):
         console.print(f"[{DIM}]This provider needs no key.[/]")
         return False
     if p["key_url"]:
-        console.print(Text.assemble(("  get a key: ", FAINT), (p["key_url"], CYAN)))
+        console.print(Text.assemble(("  get a key: ", FAINT), (p["key_url"], GLOW)))
     key = text_input(f"{provider} API key", password=True)
     if not key:
-        console.print(f"[{AMBER}]Empty — nothing saved.[/]")
+        console.print(f"[{WARN}]Empty — nothing saved.[/]")
         return False
     cfg.setdefault("keys", {})[provider] = key
     save_config(cfg)
@@ -709,7 +745,7 @@ def show_status():
     rows = []
     temp = s.get("cpu_temp_c")
     if temp is not None:
-        col = "green" if temp < 60 else AMBER if temp < 75 else "red"
+        col = "green" if temp < 60 else WARN if temp < 75 else "red"
         rows.append(("temp", Text(f"{temp} °C", style=col)))
     if s.get("throttled"):
         th = s["throttled"]
@@ -728,7 +764,7 @@ def show_status():
             v = " ".join(map(str, v))
         rows.append((label, Text(str(v))))
     g = Table.grid(padding=(0, 2))
-    g.add_column(style=VIOLET, no_wrap=True)
+    g.add_column(style=ACCENT2, no_wrap=True)
     g.add_column()
     for k, v in rows:
         g.add_row(k, v)
@@ -950,7 +986,7 @@ def record_wav():
     except Exception as e:
         err = f"microphone error: {e}"
     if err:
-        console.print(f"[{AMBER}]✗ {err}[/]")
+        console.print(f"[{WARN}]✗ {err}[/]")
         return None
     kb = KeyBindings()
 
@@ -976,7 +1012,7 @@ def record_wav():
                 ("class:hint", "   enter send · esc cancel")]
 
     app = Application(layout=Layout(Window(FormattedTextControl(render, show_cursor=False), height=1)),
-                      key_bindings=kb, style=PT_STYLE, full_screen=False, erase_when_done=True,
+                      key_bindings=kb, style=STYLE, full_screen=False, erase_when_done=True,
                       refresh_interval=0.1)
     try:
         ok = app.run()
@@ -1051,7 +1087,7 @@ def speak(text):
     except ImportError:
         voice = None
     except Exception as e:
-        tool_out(f"piper voice unavailable ({str(e)[:80]}), using system voice", style=AMBER)
+        tool_out(f"piper voice unavailable ({str(e)[:80]}), using system voice", style=WARN)
         voice = None
     if voice:
         with Thinking("Synthesizing"):
@@ -1087,7 +1123,7 @@ def speak(text):
         return
     engine = shutil.which("espeak-ng") or shutil.which("espeak")
     if not engine:
-        console.print(f"[{AMBER}]✗ no voice: sudo apt install espeak-ng[/]")
+        console.print(f"[{WARN}]✗ no voice: sudo apt install espeak-ng[/]")
         return
     _run_tts([engine, "-v", "ru" if lang == "Russian" else "en-us", "-s", "160", text])
 
@@ -1189,7 +1225,7 @@ def quiz(rounds=5):
             tool_line("nope", f"{opts[c]}  →  answer: {q['cmd']}", mark="✗", style="red")
     if asked:
         verdict = "perfect!" if score == asked else "keep going" if score < asked / 2 else "nice"
-        tool_line("score", f"{score}/{asked} · {verdict}", mark="◆", style=PINK)
+        tool_line("score", f"{score}/{asked} · {verdict}", mark="◆", style=ACCENT)
 
 
 def show_cheatsheet():
@@ -1198,7 +1234,7 @@ def show_cheatsheet():
         tool_out("empty for now — every command the agent runs for you lands here")
         return
     g = Table.grid(padding=(0, 2))
-    g.add_column(style=PINK, no_wrap=True, max_width=48)
+    g.add_column(style=ACCENT, no_wrap=True, max_width=48)
     g.add_column(style=DIM)
     for it in items:
         g.add_row(it["cmd"], it["why"])
@@ -1256,6 +1292,7 @@ if IS_WIN:  # no GPIO on a PC
 class Agent:
     def __init__(self):
         self.cfg = load_config()
+        apply_theme(self.cfg.get("theme", "ember"))
         self.messages = []
         self.allowed = set()  # "don't ask again" keys for this session
         self.undo_stack = []  # (path, previous bytes or None if the file was new)
@@ -1424,15 +1461,15 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 if e.status == 400 and attempt == 0 and "tool_use_failed" in e.message:
                     continue
                 if e.status == 401:
-                    console.print(f"[red]✗ Invalid API key.[/] Set a new one: [{PINK}]/key[/]")
+                    console.print(f"[red]✗ Invalid API key.[/] Set a new one: [{ACCENT}]/key[/]")
                 elif e.status == 404:
-                    console.print(f"[red]✗ Model '{self.model}' not found.[/] Pick another: [{PINK}]/model[/]")
+                    console.print(f"[red]✗ Model '{self.model}' not found.[/] Pick another: [{ACCENT}]/model[/]")
                 elif e.status == 429:
-                    console.print(f"[{AMBER}]✗ Rate limited. Wait a minute (or /clear to send fewer tokens).[/]")
+                    console.print(f"[{WARN}]✗ Rate limited. Wait a minute (or /clear to send fewer tokens).[/]")
                 elif e.status == 0 and self.provider == "ollama":
                     console.print("[red]✗ Ollama is not responding.[/] Start it: [cyan]sudo systemctl start ollama[/]")
                 elif e.status == 0:
-                    console.print(f"[red]✗ No connection.[/] Offline? Switch: [{PINK}]/provider[/] → ollama")
+                    console.print(f"[red]✗ No connection.[/] Offline? Switch: [{ACCENT}]/provider[/] → ollama")
                 else:
                     console.print(f"[red]✗ API error {e.status}:[/] {e.message[:300]}")
                 return None
@@ -1475,7 +1512,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 for tc in entry["tool_calls"]:
                     result = self.exec_tool(tc["function"]["name"], tc["function"]["arguments"])
                     self.messages.append({"role": "tool", "tool_call_id": tc["id"], "content": clip(result)})
-            console.print(f"[{AMBER}]Too many steps in a row — paused. Say 'continue' to go on.[/]")
+            console.print(f"[{WARN}]Too many steps in a row — paused. Say 'continue' to go on.[/]")
         except KeyboardInterrupt:
             self.repair()
             console.print(Text("⏹ interrupted", style=DIM))
@@ -1493,7 +1530,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             return True, None
         if c == 2:
             try:
-                fb = PromptSession(style=PT_STYLE).prompt([("class:prompt", "  what should it do instead? › ")]).strip()
+                fb = PromptSession(style=STYLE).prompt([("class:prompt", "  what should it do instead? › ")]).strip()
             except (EOFError, KeyboardInterrupt):
                 fb = ""
             return False, fb or None
@@ -1565,7 +1602,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                                    env=gui_env(), **isolate)
         except subprocess.TimeoutExpired as e:
             out = e.stdout if isinstance(e.stdout, str) else ""
-            tool_out(f"timed out after {SHELL_TIMEOUT}s", style=AMBER)
+            tool_out(f"timed out after {SHELL_TIMEOUT}s", style=WARN)
             return f"Timed out after {SHELL_TIMEOUT}s — the command did not finish (maybe waiting for input, or it is a GUI/long-running program: use open_app for those).\n{out or ''}"
         out = r.stdout or ""
         if marker in out:
@@ -1683,8 +1720,8 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             return
         key = self.key_for("groq")
         if not key or key == "ollama":
-            console.print(f"[{AMBER}]✗ voice input uses Whisper on Groq (free). Add a key:[/] "
-                          f"[{PINK}]liagent --key groq[/]")
+            console.print(f"[{WARN}]✗ voice input uses Whisper on Groq (free). Add a key:[/] "
+                          f"[{ACCENT}]liagent --key groq[/]")
             return
         try:
             with Thinking("Transcribing"):
@@ -1695,7 +1732,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         if not text:
             tool_out("heard nothing")
             return
-        console.print(Text.assemble(("❯ ", f"bold {PINK}"), (text, "white"), ("  (voice)", FAINT)))
+        console.print(Text.assemble(("❯ ", f"bold {ACCENT}"), (text, "white"), ("  (voice)", FAINT)))
         self.turn(text)
 
     def undo(self):
@@ -1714,7 +1751,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             p.write_bytes(prev)
         self.undo_stack.pop()
         self.notes.append(f"Note: I reverted your last change to {path} with /undo.")
-        tool_line("undone", short_path(path), mark="↶", style=VIOLET)
+        tool_line("undone", short_path(path), mark="↶", style=ACCENT2)
 
     # -- slash commands --
     def pick_model(self):
@@ -1723,7 +1760,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             with Thinking("Fetching models"):
                 ids = sorted(re.sub(r"^models/", "", m) for m in self.client.models())
         except Exception as e:
-            tool_out(f"could not fetch model list: {str(e)[:120] or type(e).__name__}", style=AMBER)
+            tool_out(f"could not fetch model list: {str(e)[:120] or type(e).__name__}", style=WARN)
         skip = ("whisper", "tts", "guard", "playai", "orpheus", "embed", "distil", "image", "audio", "moderation")
         ids = [i for i in ids if not any(s in i.lower() for s in skip)] or ids
         c = choose_model(ids, self.model, title=f"Model · {self.provider}")
@@ -1742,7 +1779,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             raise EOFError
         elif cmd == "help":
             g = Table.grid(padding=(0, 2))
-            g.add_column(style=PINK, no_wrap=True)
+            g.add_column(style=ACCENT, no_wrap=True)
             g.add_column(style=DIM)
             for c, d in COMMANDS.items():
                 g.add_row(c, d)
@@ -1760,7 +1797,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             self.cfg["auto_approve"] = not self.cfg.get("auto_approve")
             save_config(self.cfg)
             if self.cfg["auto_approve"]:
-                tool_line("yolo ON", "actions run without asking", mark="⚡", style=AMBER)
+                tool_line("yolo ON", "actions run without asking", mark="⚡", style=WARN)
             else:
                 tool_line("yolo off", "asking before actions again")
         elif cmd == "talk":
@@ -1769,7 +1806,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             self.cfg["speak"] = not self.cfg.get("speak")
             save_config(self.cfg)
             tool_line("speak", "replies are read aloud (offline voice)" if self.cfg["speak"] else "off", mark="♪",
-                      style=PINK)
+                      style=ACCENT)
         elif cmd == "learn":
             n = len(learned())
             c = choose(["Quiz me (5 questions)", "Show my cheatsheet", "Open the cheatsheet file"],
@@ -1783,6 +1820,18 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                     tool_out("no cheatsheet yet — ask the agent to do something first")
                 else:
                     os.startfile(CHEATSHEET) if IS_WIN else launch(["xdg-open", str(CHEATSHEET)])
+        elif cmd == "theme":
+            names, old = list(THEMES), THEME
+            if arg in THEMES:
+                apply_theme(arg)
+            else:
+                c = choose([f"{n:<8} {THEMES[n]['about']}" for n in names], title="Theme · live preview",
+                           start=names.index(old), on_move=lambda i: apply_theme(names[i]))
+                apply_theme(names[c] if c is not None else old)
+            self.cfg["theme"] = THEME
+            save_config(self.cfg)
+            console.print(Text("\n").join(gradient(line) for line in LOGO))
+            tool_line("theme", THEME)
         elif cmd == "undo":
             self.undo()
         elif cmd == "key":
@@ -1797,19 +1846,19 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             else:
                 self.pick_model()
         else:
-            console.print(f"Unknown command /{cmd}. [{PINK}]/help[/]")
+            console.print(f"Unknown command /{cmd}. [{ACCENT}]/help[/]")
 
 
 def welcome(agent):
     logo = Text("\n").join(gradient(line) for line in LOGO)
     info = Text.assemble(
         ("terminal agent ", "bold"), (f"v{VERSION}", FAINT), ("\n", ""),
-        (f"{agent.provider} · ", DIM), (agent.model, VIOLET), ("\n", ""),
+        (f"{agent.provider} · ", DIM), (agent.model, ACCENT2), ("\n", ""),
         (short_path(agent.cwd), FAINT),
     )
     g = Table.grid(padding=(0, 3))
     g.add_row(logo, info)
-    console.print(Panel(g, box=box.ROUNDED, border_style="#5a2d82", padding=(0, 2), expand=False))
+    console.print(Panel(g, box=box.ROUNDED, border_style=BORDER, padding=(0, 2), expand=False))
     console.print(Text("  / commands · tab complete · ctrl+c stop · ctrl+d quit", style=FAINT))
     if IS_WIN:
         console.print(Text("  windows mode: PowerShell instead of bash, no GPIO", style=FAINT))
@@ -1842,7 +1891,7 @@ def main():
     session = PromptSession(
         history=FileHistory(str(DATA_DIR / "input_history")),
         completer=SlashCompleter(), complete_while_typing=True,
-        style=PT_STYLE, bottom_toolbar=agent.toolbar, key_bindings=keys,
+        style=STYLE, bottom_toolbar=agent.toolbar, key_bindings=keys,
     )
     while True:
         try:

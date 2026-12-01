@@ -62,6 +62,7 @@ Type `/` to get the menu.
 | `/speak` | read replies aloud on/off |
 | `/learn` | quiz + your command cheatsheet |
 | `/undo` | revert the last file change |
+| `/theme` | colors: ember, matrix, amber, ice, blood, mono, neon (live preview) |
 | `/status` | system status, no AI involved |
 | `/clear` | new conversation |
 | `/yolo` | run actions without asking (careful) |
