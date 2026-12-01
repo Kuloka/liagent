@@ -48,7 +48,7 @@ from rich.table import Table
 from rich.text import Text
 
 NAME = "liagent"
-VERSION = "0.5"
+VERSION = "0.6"
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -134,6 +134,8 @@ def apply_theme(name):
         "box": f"fg:{WARN}",
         "boxtitle": f"fg:{WARN} bold",
         "body": "fg:#e4e4e4",
+        "add": "fg:#5fd75f",
+        "del": "fg:#ff5f5f",
         "sel": f"fg:{ACCENT} bold",
         "group": f"fg:{ACCENT2} bold",
         "opt": "fg:#bcbcbc",
@@ -203,16 +205,26 @@ def short_path(p):
     return "~" + p[len(home):] if p.startswith(home) else p
 
 
+TURN = {"t0": None}  # start of the current turn: the spinner's clock keeps running across phases
+
+
 class Thinking:
-    """Pulsing diamond + shimmering label. Use as a context manager."""
+    """Pulsing diamond + shimmering label. Use as a context manager.
+    The label can change mid-flight (set()); the elapsed time counts from the start of the turn."""
     FRAMES = "⋄◇◈◆◈◇"
 
     def __init__(self, label=None):
         self.label = label or random.choice(VERBS)
-        self.t0 = time.monotonic()
+        self.detail, self.badge = "", None
+        self.anim0 = time.monotonic()
+
+    def set(self, label, detail="", badge=None):
+        self.label, self.detail, self.badge = label, detail, badge
 
     def __rich__(self):
-        t = time.monotonic() - self.t0
+        now = time.monotonic()
+        t = now - self.anim0
+        elapsed = now - (TURN["t0"] or self.anim0)
         glyph = self.FRAMES[int(t * 9) % len(self.FRAMES)]
         color = blend(ACCENT, GLOW, (1 + math.sin(t * 3)) / 2)
         lab = Text()
@@ -220,8 +232,13 @@ class Thinking:
         for i, ch in enumerate(self.label):
             d = abs(i - hl)
             lab.append(ch, style="bold white" if d < 1.2 else f"bold {color}" if d < 3.5 else ACCENT)
-        return Text.assemble((glyph, f"bold {color}"), " ", lab, ("…", ACCENT),
-                             (f"  ({int(t)}s · ctrl+c to stop)", FAINT))
+        out = Text.assemble((glyph, f"bold {color}"), " ")
+        if self.badge is not None:
+            out += self.badge + Text(" ")
+        out += lab + Text("…", style=ACCENT)
+        if self.detail:
+            out += Text(f"  {self.detail}", style="bold green")
+        return out + Text(f"  ({int(elapsed)}s · ctrl+c to stop)", style=FAINT)
 
     def __enter__(self):
         self.live = Live(self, console=console, refresh_per_second=24 if (os.cpu_count() or 1) > 1 else 6, transient=True)
@@ -293,7 +310,8 @@ def choose(options, title=None, body=None, start=0, hint="↑↓ move · enter s
         if title:
             out += [("class:box", "╭─ "), ("class:boxtitle", title), ("", "\n")]
             for line in body_lines:
-                out += [("class:box", "│ "), ("class:body", line), ("", "\n")]
+                cls = "class:add" if line.startswith("+") else "class:del" if line.startswith("-") else "class:body"
+                out += [("class:box", "│ "), (cls, line), ("", "\n")]
             out += [("class:box", "╰─"), ("", "\n")]
         for i, o in enumerate(options):
             num = f"{i + 1}. " if i < 9 else "   "
@@ -485,6 +503,58 @@ def tool_line(name, arg="", mark="◇", style=None):
     console.print(Text.assemble((f"{mark} ", style), (name, "bold"), (f"  {arg}" if arg else "", "grey70")))
 
 
+LANGS = {  # extension -> (badge text, background, foreground) — GitHub's language colors
+    "py": ("py", "#3572A5", "#ffd43b"), "js": ("js", "#f1e05a", "#000000"), "mjs": ("js", "#f1e05a", "#000000"),
+    "ts": ("ts", "#3178c6", "#ffffff"), "tsx": ("tsx", "#3178c6", "#ffffff"), "jsx": ("jsx", "#f1e05a", "#000000"),
+    "html": ("html", "#e34c26", "#ffffff"), "css": ("css", "#563d7c", "#ffffff"), "sh": ("sh", "#89e051", "#000000"),
+    "bash": ("sh", "#89e051", "#000000"), "ps1": ("ps1", "#012456", "#ffffff"), "c": ("c", "#555555", "#ffffff"),
+    "h": ("h", "#555555", "#ffffff"), "cpp": ("c++", "#f34b7d", "#ffffff"), "rs": ("rs", "#dea584", "#000000"),
+    "go": ("go", "#00ADD8", "#000000"), "java": ("java", "#b07219", "#ffffff"), "json": ("json", "#cbcb41", "#000000"),
+    "md": ("md", "#083fa1", "#ffffff"), "yml": ("yml", "#cb171e", "#ffffff"), "yaml": ("yml", "#cb171e", "#ffffff"),
+    "toml": ("toml", "#9c4221", "#ffffff"), "lua": ("lua", "#000080", "#ffffff"), "rb": ("rb", "#701516", "#ffffff"),
+    "php": ("php", "#4F5D95", "#ffffff"), "ino": ("ino", "#00979D", "#ffffff"), "sql": ("sql", "#e38c00", "#000000"),
+    "txt": ("txt", "#3a3a3a", "#dddddd"), "cfg": ("cfg", "#3a3a3a", "#dddddd"), "ini": ("ini", "#3a3a3a", "#dddddd"),
+}
+
+
+def lang_badge(name):
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    label, bg, fg = LANGS.get(ext, (ext[:4] or "file", "#3a3a3a", "#dddddd"))
+    return Text(f" {label} ", style=f"bold {fg} on {bg}")
+
+
+def line_diff(old, new, context=1):
+    """Unified-diff lines (without file headers) plus counts of added/removed lines."""
+    import difflib
+    out, added, removed = [], 0, 0
+    for line in difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=context):
+        if line.startswith(("---", "+++")):
+            continue
+        if line.startswith("@@"):
+            out.append("…")
+            continue
+        added += line.startswith("+")
+        removed += line.startswith("-")
+        out.append(line)
+    return out, added, removed
+
+
+def edit_line(verb, path, added, removed):
+    console.print(Text.assemble(("✎︎ ", GLOW), (verb, "bold"), "  ") + lang_badge(path.name) +
+                  Text.assemble("  ", (short_path(str(path)), "grey70"), "  ",
+                                (f"+{added}", "bold green"), " ", (f"−{removed}", "bold red")))
+
+
+def show_diff(diff, max_lines=8):
+    shown = [d for d in diff if d != "…"][:max_lines]
+    for line in shown:
+        style = "green" if line.startswith("+") else "red" if line.startswith("-") else FAINT
+        console.print(Text("  │ ", style=FAINT) + Text(line[:150], style=style))
+    rest = len([d for d in diff if d != "…"]) - len(shown)
+    if rest > 0:
+        console.print(Text(f"  │ … +{rest} more changed lines", style=FAINT))
+
+
 def tool_out(text, max_lines=4, style=DIM):
     lines = text.rstrip().splitlines() or ["(empty)"]
     for i, line in enumerate(lines[:max_lines]):
@@ -606,29 +676,32 @@ class LLM:
         self.key, self.timeout = api_key, timeout
         self.last_headers, self.last_usage = {}, None
 
-    def _request(self, path, body=None, data=None, content_type="application/json", retries=2):
+    @staticmethod
+    def _error_text(err):
+        if isinstance(err, dict):
+            msg = err.get("message", str(err))
+            return msg + (f" ({err['code']})" if err.get("code") else "")
+        return str(err)
+
+    def _open(self, path, body=None, data=None, content_type="application/json", retries=2):
+        """Open a request with retries; maps every failure to APIError. Caller closes the response."""
         if body is not None:
             data = json.dumps(body).encode()
         headers = {"Authorization": f"Bearer {self.key}", "User-Agent": f"{NAME}/{VERSION}",
-                   "Accept": "application/json"}
+                   "Accept": "application/json, text/event-stream"}
         if data is not None:
             headers["Content-Type"] = content_type
         req = urllib.request.Request(self.base + path, data=data, headers=headers,
                                      method="POST" if data is not None else "GET")
         for attempt in range(retries + 1):
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    res = json.loads(r.read().decode("utf-8"))
-                    self.last_headers = {k.lower(): v for k, v in r.headers.items()}
-                    self.last_usage = res.get("usage") if isinstance(res, dict) else None
-                    return res
+                r = urllib.request.urlopen(req, timeout=self.timeout)
+                self.last_headers = {k.lower(): v for k, v in r.headers.items()}
+                return r
             except urllib.error.HTTPError as e:
                 raw = e.read().decode("utf-8", "replace")
                 try:
-                    err = json.loads(raw).get("error", raw)
-                    msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
-                    if isinstance(err, dict) and err.get("code"):
-                        msg += f" ({err['code']})"
+                    msg = self._error_text(json.loads(raw).get("error", raw))
                 except (ValueError, AttributeError):
                     msg = raw[:300] or e.reason
                 if e.code >= 500 and attempt < retries:
@@ -641,8 +714,55 @@ class LLM:
                     continue
                 raise APIError(0, str(getattr(e, "reason", e)))
 
+    def _request(self, path, **kw):
+        with self._open(path, **kw) as r:
+            res = json.loads(r.read().decode("utf-8"))
+        self.last_usage = res.get("usage") if isinstance(res, dict) else None
+        return res
+
     def chat(self, **payload):
         return self._request("/chat/completions", body=payload)["choices"][0]["message"]
+
+    def chat_stream(self, on_event=None, **payload):
+        """Streaming chat (SSE). on_event(kind, data) gets 'reasoning' / 'text' / 'tool' as they arrive,
+        so the UI can show what the model is doing. Returns the assembled assistant message."""
+        payload = dict(payload, stream=True, stream_options={"include_usage": True})
+        text, calls, usage = [], {}, None
+        try:
+            with self._open("/chat/completions", body=payload) as r:
+                for raw in r:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    chunk = json.loads(data)
+                    if chunk.get("error"):
+                        raise APIError(400, self._error_text(chunk["error"]))
+                    usage = chunk.get("usage") or (chunk.get("x_groq") or {}).get("usage") or usage
+                    for choice in chunk.get("choices") or []:
+                        delta = choice.get("delta") or {}
+                        if delta.get("reasoning") or delta.get("reasoning_content"):
+                            on_event and on_event("reasoning", None)
+                        if delta.get("content"):
+                            text.append(delta["content"])
+                            on_event and on_event("text", None)
+                        for tc in delta.get("tool_calls") or []:
+                            slot = calls.setdefault(tc.get("index", len(calls)), {
+                                "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                            slot["id"] = tc.get("id") or slot["id"]
+                            fn_ = tc.get("function") or {}
+                            slot["function"]["name"] += fn_.get("name") or ""
+                            slot["function"]["arguments"] += fn_.get("arguments") or ""
+                            on_event and on_event("tool", slot)
+        except (ConnectionError, TimeoutError, socket.timeout) as e:
+            raise APIError(0, f"stream interrupted: {e}")
+        self.last_usage = usage
+        msg = {"role": "assistant", "content": "".join(text) or None}
+        if calls:
+            msg["tool_calls"] = [dict(calls[i], id=calls[i]["id"] or f"call_{i}") for i in sorted(calls)]
+        return msg
 
     def models(self):
         return [m["id"] for m in self._request("/models").get("data", [])]
@@ -1979,16 +2099,24 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
     # -- llm call --
     def call_llm(self):
         msgs = [{"role": "system", "content": self.system_prompt()}] + self.trimmed()
-        for attempt in range(2):
+        for attempt in range(3):
             try:
-                with Thinking():
-                    msg = self.client.chat(model=self.model, messages=msgs, tools=TOOLS, tool_choice="auto",
-                                           max_tokens=4096)
+                with Thinking() as th:
+                    kw = dict(model=self.model, messages=msgs, tools=TOOLS, tool_choice="auto", max_tokens=4096)
+                    if self.cfg.get("no_stream"):
+                        msg = self.client.chat(**kw)
+                    else:
+                        msg = self.client.chat_stream(on_event=lambda k, d: self.on_stream(th, k, d), **kw)
                 self.count_tokens()
                 return msg
             except APIError as e:
                 # Groq returns 400 'tool_use_failed' when a model emits a malformed tool call — retry once.
                 if e.status == 400 and attempt == 0 and "tool_use_failed" in e.message:
+                    continue
+                # a provider that can't stream: remember and fall back to plain requests
+                if e.status in (400, 422) and "stream" in e.message.lower() and not self.cfg.get("no_stream"):
+                    self.cfg["no_stream"] = True
+                    save_config(self.cfg)
                     continue
                 if e.status == 401:
                     console.print(f"[red]✗ Invalid API key.[/] Set a new one: [{ACCENT}]/key[/]")
@@ -2008,7 +2136,31 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 return None
         return None
 
+    @staticmethod
+    def on_stream(th, kind, data):
+        """Turn stream events into spinner phases: Thinking → Writing → Editing file.py (+N lines)."""
+        if kind == "text":
+            th.set("Writing")
+        elif kind == "tool":
+            name, args = data["function"]["name"], data["function"]["arguments"]
+            if name == "write_file":
+                m = re.search(r'"path"\s*:\s*"((?:[^"\\]|\\.)*)"', args)
+                fname = os.path.basename(m.group(1).replace("\\\\", "\\")) if m else "file"
+                lines = args.split('"content"', 1)[1].count("\\n") + 1 if '"content"' in args else 0
+                th.set(f"Editing {fname}", f"+{lines} lines" if lines else "", lang_badge(fname) if m else None)
+            elif name == "run_shell":
+                th.set("Preparing command")
+            elif name:
+                th.set(f"Calling {name}")
+
     def turn(self, text):
+        TURN["t0"] = time.monotonic()
+        try:
+            self._turn(text)
+        finally:
+            TURN["t0"] = None
+
+    def _turn(self, text):
         sent = text
         if self.notes:
             sent = "[" + " ".join(self.notes) + "]\n" + text
@@ -2162,8 +2314,12 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
 
     def tool_write_file(self, path, content, append=False):
         p = self.path(path)
-        verb = "Append" if append else ("Overwrite" if p.exists() else "Create")
-        ok, fb = self.permit(f"{verb} · {short_path(str(p))}", content,
+        old = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else None
+        new = (old or "") + content if append else content
+        diff, added, removed = line_diff(old or "", new)
+        verb = "Append" if append else ("Edit" if old is not None else "Create")
+        body = "\n".join(diff)
+        ok, fb = self.permit(f"{verb} · {short_path(str(p))}  +{added} −{removed}", body,
                              "write", "Yes, and don't ask again for files this session")
         if not ok:
             return self.denied(fb)
@@ -2171,8 +2327,10 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "a" if append else "w", encoding="utf-8") as f:
             f.write(content)
-        tool_line(verb, f"{short_path(str(p))}  ({len(content.splitlines())} lines)")
-        return f"OK, wrote {len(content)} chars to {p}"
+        edit_line(verb, p, added, removed)
+        if old is not None:
+            show_diff(diff)
+        return f"OK, wrote {len(content)} chars to {p} (+{added} -{removed} lines)"
 
     def tool_list_dir(self, path="."):
         p = self.path(path)

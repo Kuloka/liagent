@@ -20,6 +20,9 @@ It can:
 - **learn Linux as you go**: every command it runs for you is saved with a one-line explanation.
   `/learn` shows your cheatsheet and quizzes you on it, mixed with Linux basics
 - **/undo**: revert the last file it wrote or created
+- **see it code**: file edits show a language badge, `+added −removed` and a colored diff; the spinner switches to
+  `Editing snake.py +42 lines` while the model writes (live with providers that stream tool calls), and its clock
+  keeps running for the whole turn
 - **memory**: tell it lasting facts ("my LED is on GPIO17") and it remembers them across sessions; `/memory` to view or forget
 - **/hud**: full-screen live dashboard — CPU and temperature graphs, RAM, disk, battery, network speed, Wi-Fi signal
 - **/wifi**: scan networks and connect from a menu; the password goes to the OS, never to the AI
