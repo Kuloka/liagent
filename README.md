@@ -2,7 +2,7 @@
 
 # liagent
 
-Terminal AI agent for Raspberry Pi cyberdecks. Runs on **every Pi** (Zero … 5, 32/64-bit): one Python file,
+Terminal AI agent for Raspberry Pi cyberdecks. Runs on **every Pi** (Zero … 5, 32/64-bit) with Raspberry Pi OS, Kali or any Debian: one Python file,
 two pure-Python dependencies, ~23 MB installed, ~40 MB RAM. Also runs on Windows for testing.
 
 **Does:** shell commands (each one behind a yes / always / no menu) · files with diffs and `/undo` · system

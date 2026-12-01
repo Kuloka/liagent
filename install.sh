@@ -1,25 +1,44 @@
 #!/usr/bin/env bash
-# liagent installer for Raspberry Pi OS — any Pi (Zero/1/2/3/4/5, 32- or 64-bit), Bullseye or newer.
-# Core needs only pure-Python packages; nothing has to be compiled.
+# liagent installer for a Raspberry Pi — any model (Zero … 5, 32/64-bit) on any Debian-based OS:
+# Raspberry Pi OS (Bullseye+), Kali Linux, Ubuntu, DietPi… Core needs only pure-Python packages.
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
 if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))'; then
-  echo "liagent needs Python 3.8+ (Raspberry Pi OS Bullseye or newer)."; exit 1
+  echo "liagent needs Python 3.8+."; exit 1
 fi
 
-echo ">> system packages"
+echo ">> system packages for $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-this system}")"
 sudo apt-get update
-# python3-rich / prompt-toolkit from apt save a pip download on slow Pis;
-# alsa-utils (arecord/aplay) + espeak-ng = voice without any heavy libraries.
-sudo apt-get install -y python3-venv python3-gpiozero python3-lgpio python3-rich python3-prompt-toolkit \
-  wireless-tools alsa-utils espeak-ng || \
-sudo apt-get install -y python3-venv python3-gpiozero alsa-utils espeak-ng || true
+# Only ask apt for packages this distro actually has (Kali has no python3-lgpio, etc.).
+# rich/prompt-toolkit from apt save a pip download; alsa-utils + espeak-ng = voice without heavy libraries.
+WANT="python3-venv python3-gpiozero python3-lgpio python3-rich python3-prompt-toolkit wireless-tools alsa-utils espeak-ng"
+HAVE=""
+for p in $WANT; do apt-cache show "$p" >/dev/null 2>&1 && HAVE="$HAVE $p"; done
+# shellcheck disable=SC2086
+sudo apt-get install -y $HAVE || echo "   some packages failed to install - continuing"
 
 echo ">> virtual environment"
 # --system-site-packages: apt's gpiozero/lgpio/rich are visible inside the venv
 python3 -m venv --system-site-packages "$DIR/.venv"
 "$DIR/.venv/bin/pip" install -q -r "$DIR/requirements.txt"
+
+if ls /dev/gpiochip* >/dev/null 2>&1; then
+  if ! "$DIR/.venv/bin/python" -c "import gpiozero, lgpio" 2>/dev/null; then
+    echo ">> GPIO libraries (pip)"
+    "$DIR/.venv/bin/pip" install -q gpiozero lgpio || echo "   GPIO libraries failed - everything else works"
+  fi
+  if [ ! -w /dev/gpiochip0 ]; then
+    # Raspberry Pi OS does this out of the box; Kali and others don't
+    echo ">> GPIO access for $USER"
+    sudo groupadd -f gpio
+    echo 'SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"' | \
+      sudo tee /etc/udev/rules.d/60-liagent-gpio.rules >/dev/null
+    sudo usermod -aG gpio "$USER"
+    sudo udevadm control --reload-rules && sudo udevadm trigger || true
+    echo "   GPIO works after you log out and back in (or reboot)"
+  fi
+fi
 
 ARCH="$(uname -m)"
 if [ "$ARCH" = "aarch64" ] && [ "${LIAGENT_NO_PIPER:-0}" != "1" ]; then
@@ -51,6 +70,8 @@ echo ">> command 'liagent'"
 mkdir -p "$HOME/.local/bin"
 cat > "$HOME/.local/bin/liagent" <<EOS
 #!/usr/bin/env bash
+# lgpio drops helper files in the working dir; keep them out of the user's folders
+export LG_WD="\${XDG_RUNTIME_DIR:-/tmp}"
 exec "$DIR/.venv/bin/python" "$DIR/agent.py" "\$@"
 EOS
 chmod +x "$HOME/.local/bin/liagent"

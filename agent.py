@@ -666,6 +666,23 @@ def run_quiet(cmd):
         return None
 
 
+SUDO_RE = re.compile(r"(^|[;&|(`\s])sudo(?=\s)")
+
+
+def os_name():
+    m = re.search(r'PRETTY_NAME="([^"]+)"', read_sys("/etc/os-release") or "")
+    return m.group(1) if m else platform.platform()
+
+
+def desktop_session():
+    t = os.environ.get("XDG_SESSION_TYPE")
+    if t:
+        return t
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return "wayland"
+    return "x11" if os.environ.get("DISPLAY") else "none detected (maybe SSH or a text console)"
+
+
 def gui_env():
     """Environment that lets GUI apps appear on the deck's screen even when we run over SSH/TTY."""
     env = os.environ.copy()
@@ -1942,6 +1959,7 @@ class Agent:
         self.messages = []
         self.allowed = set()  # "don't ask again" keys for this session
         self.undo_stack = []  # (path, previous bytes or None if the file was new)
+        self.sudo_pw = None   # sudo password for this session only (Kali etc.); never stored or sent anywhere
         self.notes = []       # things to tell the model with the next user message (e.g. an /undo)
         self.cwd = str(Path.home())
         self.client = None
@@ -2088,10 +2106,16 @@ No admin rights - if needed, tell the user. Install apps with
 To open an app: list_apps, then open_app with the id. Files, folders, URLs and `ms-settings:` also go to open_app.
 The user is learning Linux / Raspberry Pi: answer questions about them, but commands here are PowerShell.
 {common}{self.memory_block()}"""
-        return f"""You are {NAME}, an AI agent in the terminal of a home-built cyberdeck running on a Raspberry Pi 5.
-OS: Raspberry Pi OS (Debian), Wayland desktop. {head}
+        distro = os_name()
+        kali = ("\nThis is Kali Linux: no raspi-config, vcgencmd may be missing; manage Wi-Fi with nmcli, services "
+                "with systemctl. Don't run offensive security tools against networks or devices the user doesn't "
+                "own.") if "kali" in distro.lower() else ""
+        return f"""You are {NAME}, an AI agent in the terminal of a home-built cyberdeck.
+Hardware: {read_sys("/proc/device-tree/model") or platform.machine()}. OS: {distro}. Desktop: {desktop_session()}.
+{head}{kali}
 The user is new to Linux: explain new concepts in one simple sentence.
 Install software with `sudo apt install -y ...` (use `apt-cache search` first if unsure of the package name).
+Use sudo normally when needed: if it wants a password, the app asks the user for it itself (it never reaches you).
 Non-interactive commands only: `top -bn1`, `apt -y`, `systemctl --no-pager`, `journalctl --no-pager -n 50`.
 To open an app: list_apps, then open_app with the id. Files and URLs also go to open_app.
 GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that pins are 3.3 V, not 5 V.
@@ -2276,6 +2300,24 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         tool_line("system", f"{temp}cpu {s['cpu_percent']}% · ram {s['ram']}")
         return json.dumps(s, ensure_ascii=False)
 
+    def sudo_password(self):
+        """'' if sudo needs no password (Pi OS), the password if verified, False if the user gave up."""
+        if self.sudo_pw is not None:
+            return self.sudo_pw
+        quiet = {"capture_output": True, "start_new_session": True}
+        if subprocess.run(["sudo", "-n", "true"], stdin=subprocess.DEVNULL, **quiet).returncode == 0:
+            self.sudo_pw = ""
+            return ""
+        for _ in range(3):
+            pw = text_input(f"sudo password for {getpass.getuser()} (stays on this device)", password=True)
+            if not pw:
+                return False
+            if subprocess.run(["sudo", "-S", "-p", "", "-v"], input=(pw + "\n").encode(), **quiet).returncode == 0:
+                self.sudo_pw = pw
+                return pw
+            tool_out("wrong password, try again", style=WARN)
+        return False
+
     def tool_run_shell(self, command, why=""):
         words = command.split()
         first = " ".join(words[:2]) if words and words[0] in ("sudo", "bash", "sh", "powershell", "cmd", "env") \
@@ -2285,6 +2327,20 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         if not ok:
             return self.denied(fb)
         tool_line("Shell", command.replace("\n", " ⏎ ")[:150])
+        original, pw, askpass, env = command, "", None, gui_env()
+        if not IS_WIN and SUDO_RE.search(command):
+            pw = self.sudo_password()
+            if pw is False:
+                return "The user did not enter the sudo password, so the command was not run."
+            if pw:
+                # sudo -A asks a throwaway owner-only script, and only when it really needs the password —
+                # it never goes through the command's stdin, env or output
+                fd, askpass = tempfile.mkstemp(prefix="liagent-askpass-", suffix=".sh")
+                os.write(fd, f"#!/bin/sh\ncat <<'__LIAGENT_PW__'\n{pw}\n__LIAGENT_PW__\n".encode())
+                os.close(fd)
+                os.chmod(askpass, 0o700)
+                command = SUDO_RE.sub(r"\1sudo -A", command)
+                env["SUDO_ASKPASS"] = askpass
         marker = "__NYX_CWD__"
         if IS_WIN:
             script = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8\n"
@@ -2302,13 +2358,19 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         try:
             with Thinking("Running"):
                 r = subprocess.run(argv, cwd=self.cwd, capture_output=True, text=True, encoding="utf-8",
-                                   errors="replace", stdin=subprocess.DEVNULL, timeout=SHELL_TIMEOUT,
-                                   env=gui_env(), **isolate)
+                                   errors="replace", stdin=subprocess.DEVNULL, timeout=SHELL_TIMEOUT, env=env,
+                                   **isolate)
         except subprocess.TimeoutExpired as e:
             out = e.stdout if isinstance(e.stdout, str) else ""
+            out = out.replace(pw, "******") if pw else out
             tool_out(f"timed out after {SHELL_TIMEOUT}s", style=WARN)
             return f"Timed out after {SHELL_TIMEOUT}s — the command did not finish (maybe waiting for input, or it is a GUI/long-running program: use open_app for those).\n{out or ''}"
+        finally:
+            if askpass:
+                os.unlink(askpass)
         out = r.stdout or ""
+        if pw:  # belt and braces: the password must never reach the screen log or the model
+            out, r.stderr = out.replace(pw, "******"), (r.stderr or "").replace(pw, "******")
         if marker in out:
             out, _, newcwd = out.rpartition(marker)
             if os.path.isdir(newcwd.strip()):
@@ -2319,7 +2381,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         if r.returncode == 0:
             tool_out(combined or "(empty)")
             try:
-                learn_add(command, why)
+                learn_add(original, why)
             except OSError:
                 pass
         else:
