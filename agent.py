@@ -1035,7 +1035,7 @@ def gpio_tool(action, pin, value=None, pull="down"):
     try:
         from gpiozero import DigitalInputDevice, DigitalOutputDevice, PWMOutputDevice
     except ImportError:
-        return "gpiozero is not installed. Run install.sh or: sudo apt install python3-gpiozero python3-lgpio"
+        return "gpiozero is not installed: sudo apt install python3-gpiozero python3-lgpio"
 
     dev = _gpio.get(pin)
 

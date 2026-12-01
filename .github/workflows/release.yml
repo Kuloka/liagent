@@ -1,0 +1,50 @@
+name: release
+
+# Push a tag like v0.6.0 -> build liagent_all.deb, prove it installs on a clean system, publish a release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: python3 packaging/build_deb.py dist
+
+      - name: Check package structure
+        run: |
+          dpkg-deb --info dist/liagent_all.deb
+          dpkg-deb --contents dist/liagent_all.deb
+
+      - name: Install on a clean system and run
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./dist/liagent_all.deb
+          liagent --help
+          python3 -c "import ast; ast.parse(open('/usr/lib/liagent/agent.py').read())"
+          test -f /usr/lib/liagent/samples/en_cpu_temp.wav
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/liagent_all.deb \
+            --title "liagent $GITHUB_REF_NAME" \
+            --notes "Install on a Raspberry Pi (Raspberry Pi OS Bookworm, Kali, Ubuntu, any Debian):
+
+          \`\`\`bash
+          wget https://github.com/Kuloka/liagent/releases/latest/download/liagent_all.deb
+          sudo apt install ./liagent_all.deb
+          liagent --key
+          liagent
+          \`\`\`
+
+          See PI.md for details."

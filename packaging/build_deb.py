@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Build liagent_all.deb from the last git commit, in pure Python (no dpkg needed — works on Windows and in CI).
+
+    python packaging/build_deb.py [out_dir]
+
+The package is architecture-independent: it installs agent.py into /usr/lib/liagent and a `liagent` command,
+and lets apt pull python3-rich and python3-prompt-toolkit. No API key is ever included.
+"""
+import gzip
+import hashlib
+import io
+import re
+import subprocess
+import sys
+import tarfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+NOW = int(time.time())
+
+CONTROL = """Package: liagent
+Version: {version}
+Architecture: all
+Maintainer: Kuloka <282323404+Kuloka@users.noreply.github.com>
+Depends: python3 (>= 3.8), python3-rich (>= 10), python3-prompt-toolkit (>= 3)
+Recommends: alsa-utils, espeak-ng, wireless-tools, python3-gpiozero
+Suggests: python3-lgpio, python3-psutil
+Section: utils
+Priority: optional
+Homepage: https://github.com/Kuloka/liagent
+Installed-Size: {size_kb}
+Description: terminal AI agent for Raspberry Pi cyberdecks
+ Chat with an AI in the terminal that runs shell commands (each behind a
+ yes/no menu), edits files with diffs and undo, shows a live system HUD,
+ manages Wi-Fi and GPIO, talks and listens, and teaches Linux as it goes.
+ Works with any OpenAI-compatible provider (Groq, Gemini, OpenRouter,
+ Ollama offline, ...). Runs on every Raspberry Pi.
+"""
+
+LAUNCHER = """#!/bin/sh
+# lgpio drops helper files in the working dir; keep them out of the user's folders
+export LG_WD="${XDG_RUNTIME_DIR:-/tmp}"
+exec python3 /usr/lib/liagent/agent.py "$@"
+"""
+
+# GPIO access for the installing user. Raspberry Pi OS ships its own rules; Kali & co. don't.
+POSTINST = """#!/bin/sh
+set -e
+if [ "$1" = "configure" ] && ls /dev/gpiochip* >/dev/null 2>&1; then
+  getent group gpio >/dev/null || groupadd --system gpio
+  if ! grep -rqs gpiochip /etc/udev/rules.d /lib/udev/rules.d /usr/lib/udev/rules.d; then
+    echo 'SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"' > /etc/udev/rules.d/60-liagent-gpio.rules
+    udevadm control --reload-rules >/dev/null 2>&1 || true
+    udevadm trigger --subsystem-match=gpio >/dev/null 2>&1 || true
+  fi
+  if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ] && ! id -nG "$SUDO_USER" | grep -qw gpio; then
+    usermod -aG gpio "$SUDO_USER" && echo "liagent: added $SUDO_USER to the gpio group (log in again for GPIO)"
+  fi
+fi
+echo "liagent installed. Set a key:  liagent --key     Run:  liagent"
+exit 0
+"""
+
+POSTRM = """#!/bin/sh
+set -e
+if [ "$1" = "purge" ]; then rm -f /etc/udev/rules.d/60-liagent-gpio.rules; fi
+exit 0
+"""
+
+COPYRIGHT = """Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: liagent
+Source: https://github.com/Kuloka/liagent
+
+Files: *
+Copyright: Kuloka
+License: see the repository
+"""
+
+
+def git_show(path):
+    return subprocess.run(["git", "show", f"HEAD:{path}"], cwd=ROOT, capture_output=True, check=True).stdout
+
+
+def tar_gz(entries):
+    """entries: list of (path, bytes|None for dir, mode). Owned by root, like a real package."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tar:
+        for path, data, mode in entries:
+            info = tarfile.TarInfo("./" + path if path else ".")
+            info.uid = info.gid = 0
+            info.uname = info.gname = "root"
+            info.mtime = NOW
+            info.mode = mode
+            if data is None:
+                info.type = tarfile.DIRTYPE
+                tar.addfile(info)
+            else:
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+    return gzip.compress(raw.getvalue(), mtime=NOW)
+
+
+def ar_member(name, data):
+    header = f"{name:<16}{NOW:<12}{0:<6}{0:<6}{100644:<8}{len(data):<10}`\n".encode()
+    return header + data + (b"\n" if len(data) % 2 else b"")
+
+
+def main():
+    out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "dist"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    agent = git_show("agent.py")
+    version = re.search(rb'VERSION = "([^"]+)"', agent).group(1).decode()
+    files = {"usr/lib/liagent/agent.py": (agent, 0o644),
+             "usr/bin/liagent": (LAUNCHER.encode(), 0o755),
+             "usr/share/doc/liagent/copyright": (COPYRIGHT.encode(), 0o644),
+             "usr/share/doc/liagent/README.md": (git_show("README.md"), 0o644)}
+    for wav in subprocess.run(["git", "ls-files", "samples"], cwd=ROOT, capture_output=True, text=True,
+                              check=True).stdout.split():
+        files[f"usr/lib/liagent/{wav}"] = (git_show(wav), 0o644)
+
+    dirs = sorted({str(Path(p).parent).replace("\\", "/") for p in files} |
+                  {"usr", "usr/lib", "usr/share", "usr/share/doc", "usr/bin"})
+    dirs = sorted({d for p in dirs for d in [("/".join(p.split("/")[:i + 1])) for i in range(len(p.split("/")))]})
+    data_entries = [("", None, 0o755)] + [(d, None, 0o755) for d in dirs] + \
+                   [(p, d, m) for p, (d, m) in sorted(files.items())]
+    size_kb = sum(len(d) for d, _ in files.values()) // 1024 + 1
+    md5sums = "".join(f"{hashlib.md5(d).hexdigest()}  {p}\n" for p, (d, _) in sorted(files.items()))
+    control_entries = [("", None, 0o755),
+                       ("control", CONTROL.format(version=version, size_kb=size_kb).encode(), 0o644),
+                       ("md5sums", md5sums.encode(), 0o644),
+                       ("postinst", POSTINST.encode(), 0o755),
+                       ("postrm", POSTRM.encode(), 0o755)]
+
+    deb = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n") + \
+        ar_member("control.tar.gz", tar_gz(control_entries)) + ar_member("data.tar.gz", tar_gz(data_entries))
+    out = out_dir / "liagent_all.deb"
+    out.write_bytes(deb)
+    print(f"{out}  v{version}  {len(deb) // 1024} KB  ({len(files)} files)")
+
+
+if __name__ == "__main__":
+    main()

@@ -35,7 +35,7 @@ if ls /dev/gpiochip* >/dev/null 2>&1; then
     echo 'SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"' | \
       sudo tee /etc/udev/rules.d/60-liagent-gpio.rules >/dev/null
     sudo usermod -aG gpio "$USER"
-    sudo udevadm control --reload-rules && sudo udevadm trigger || true
+    sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=gpio || true
     echo "   GPIO works after you log out and back in (or reboot)"
   fi
 fi
