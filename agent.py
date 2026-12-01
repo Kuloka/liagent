@@ -5,6 +5,7 @@ Talks to any OpenAI-compatible API (Groq by default, Ollama for offline use)
 and can run shell commands, read/write files, show system status, open apps
 and drive GPIO pins. Anything that changes the system asks for permission.
 """
+import array
 import configparser
 import getpass
 import io
@@ -19,22 +20,17 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import urllib.error
 import urllib.request
+import uuid
 import wave
 from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-from openai import (
-    APIConnectionError,
-    APIStatusError,
-    AuthenticationError,
-    BadRequestError,
-    NotFoundError,
-    OpenAI,
-    RateLimitError,
-)
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import Application
 from prompt_toolkit.completion import Completer, Completion
@@ -52,7 +48,7 @@ from rich.table import Table
 from rich.text import Text
 
 NAME = "liagent"
-VERSION = "0.3"
+VERSION = "0.4"
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -191,7 +187,7 @@ class Thinking:
                              (f"  ({int(t)}s · ctrl+c to stop)", FAINT))
 
     def __enter__(self):
-        self.live = Live(self, console=console, refresh_per_second=24, transient=True)
+        self.live = Live(self, console=console, refresh_per_second=24 if (os.cpu_count() or 1) > 1 else 6, transient=True)
         self.live.__enter__()
         return self
 
@@ -396,11 +392,132 @@ def gui_env():
     return env
 
 
+# ───────────────────────────── LLM client ─────────────────────────────
+# Plain urllib instead of the openai SDK: no pydantic/httpx, so it installs on any Pi (armv6 too).
+
+class APIError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status, self.message = status, message
+
+
+class LLM:
+    def __init__(self, base_url, api_key, timeout=120):
+        self.base = (base_url or "").rstrip("/")
+        self.key, self.timeout = api_key, timeout
+
+    def _request(self, path, body=None, data=None, content_type="application/json", retries=2):
+        if body is not None:
+            data = json.dumps(body).encode()
+        headers = {"Authorization": f"Bearer {self.key}", "User-Agent": f"{NAME}/{VERSION}",
+                   "Accept": "application/json"}
+        if data is not None:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(self.base + path, data=data, headers=headers,
+                                     method="POST" if data is not None else "GET")
+        for attempt in range(retries + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            except urllib.error.HTTPError as e:
+                raw = e.read().decode("utf-8", "replace")
+                try:
+                    err = json.loads(raw).get("error", raw)
+                    msg = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+                    if isinstance(err, dict) and err.get("code"):
+                        msg += f" ({err['code']})"
+                except (ValueError, AttributeError):
+                    msg = raw[:300] or e.reason
+                if e.code >= 500 and attempt < retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise APIError(e.code, msg)
+            except (urllib.error.URLError, TimeoutError, ConnectionError, socket.timeout) as e:
+                if attempt < retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise APIError(0, str(getattr(e, "reason", e)))
+
+    def chat(self, **payload):
+        return self._request("/chat/completions", body=payload)["choices"][0]["message"]
+
+    def models(self):
+        return [m["id"] for m in self._request("/models").get("data", [])]
+
+    def transcribe(self, audio, model, filename="speech.wav"):
+        boundary = uuid.uuid4().hex
+        parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\n{model}\r\n'.encode(),
+                 f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+                 f"Content-Type: application/octet-stream\r\n\r\n".encode(), audio,
+                 f"\r\n--{boundary}--\r\n".encode()]
+        res = self._request("/audio/transcriptions", data=b"".join(parts),
+                            content_type=f"multipart/form-data; boundary={boundary}")
+        return res.get("text", "").strip()
+
+
 # ───────────────────────────── system status ─────────────────────────────
 
-def system_status():
-    import psutil
+def _cpu_times():
+    vals = [int(x) for x in (read_sys("/proc/stat") or "cpu 0 0 0 0").splitlines()[0].split()[1:]]
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    return idle, sum(vals)
 
+
+def _linux_stats(s):
+    """Everything from /proc and /sys — no psutil, works on every Pi."""
+    i1, t1 = _cpu_times()
+    time.sleep(0.3)
+    i2, t2 = _cpu_times()
+    s["cpu_percent"] = round(100 * (1 - (i2 - i1) / max(t2 - t1, 1)), 1)
+    f = read_sys("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
+    s["cpu_mhz"] = int(f) // 1000 if f and f.isdigit() else None
+    up = read_sys("/proc/uptime")
+    s["uptime_min"] = int(float(up.split()[0]) / 60) if up else None
+    mem = {}
+    for line in (read_sys("/proc/meminfo") or "").splitlines():
+        k, _, v = line.partition(":")
+        mem[k] = int(v.split()[0]) / 2**20 if v.strip() else 0  # GB
+    if mem.get("MemTotal"):
+        used = mem["MemTotal"] - mem.get("MemAvailable", 0)
+        s["ram"] = f"{used:.1f}/{mem['MemTotal']:.1f} GB ({100 * used / mem['MemTotal']:.0f}%)"
+        s["swap"] = f"{mem.get('SwapTotal', 0) - mem.get('SwapFree', 0):.1f}/{mem.get('SwapTotal', 0):.1f} GB"
+    s["battery"] = "not found"
+    for ps in Path("/sys/class/power_supply").glob("*"):
+        if read_sys(ps / "type") == "Battery" and read_sys(ps / "capacity"):
+            s["battery"] = f"{read_sys(ps / 'capacity')}% ({(read_sys(ps / 'status') or '').lower()})"
+            break
+    s["wifi_ssid"] = run_quiet(["iwgetid", "-r"]) or None
+    ips = {}
+    for line in (run_quiet(["ip", "-4", "-o", "addr", "show"]) or "").splitlines():
+        parts = line.split()
+        if len(parts) > 3 and parts[1] != "lo":
+            ips[parts[1]] = parts[3].split("/")[0]
+    s["ip"] = ips
+
+
+def _psutil_stats(s):
+    """Windows (test builds): psutil if present."""
+    try:
+        import psutil
+    except ImportError:
+        return
+    s["cpu_percent"] = psutil.cpu_percent(interval=0.3)
+    freq = psutil.cpu_freq()
+    s["cpu_mhz"] = int(freq.current) if freq else None
+    s["uptime_min"] = int((time.time() - psutil.boot_time()) / 60)
+    vm, sw = psutil.virtual_memory(), psutil.swap_memory()
+    s["ram"] = f"{vm.used / 2**30:.1f}/{vm.total / 2**30:.1f} GB ({vm.percent}%)"
+    s["swap"] = f"{sw.used / 2**30:.1f}/{sw.total / 2**30:.1f} GB"
+    bat = psutil.sensors_battery()
+    s["battery"] = f"{bat.percent:.0f}% ({'charging' if bat.power_plugged else 'on battery'})" if bat else "not found"
+    out = run_quiet(["netsh", "wlan", "show", "interfaces"]) or ""
+    m = re.search(r"^\s*SSID\s*:\s*(.+)$", out, re.M)
+    s["wifi_ssid"] = m.group(1).strip() if m else None
+    s["ip"] = {i: a.address for i, addrs in psutil.net_if_addrs().items() for a in addrs
+               if a.family == socket.AF_INET and "Loopback" not in i and not a.address.startswith("169.254.")}
+
+
+def system_status():
     s = {}
     s["model"] = read_sys("/proc/device-tree/model") or platform.machine()
     osr = read_sys("/etc/os-release") or ""
@@ -408,13 +525,8 @@ def system_status():
     s["os"] = m.group(1) if m else platform.platform()
     s["kernel"] = platform.release()
     s["hostname"] = socket.gethostname()
-    s["uptime_min"] = int((time.time() - psutil.boot_time()) / 60)
-
     t = read_sys("/sys/class/thermal/thermal_zone0/temp")
     s["cpu_temp_c"] = round(int(t) / 1000, 1) if t and t.isdigit() else None
-    s["cpu_percent"] = psutil.cpu_percent(interval=0.4)
-    freq = psutil.cpu_freq()
-    s["cpu_mhz"] = int(freq.current) if freq else None
     if hasattr(os, "getloadavg"):
         s["load_avg"] = [round(x, 2) for x in os.getloadavg()]
     thr = run_quiet(["vcgencmd", "get_throttled"])
@@ -426,43 +538,16 @@ def system_status():
             "throttled_now": bool(val & 0x4),
             "undervoltage_since_boot": bool(val & 0x10000),
         }
-    fan = None
     for p in Path("/sys/devices/platform/cooling_fan/hwmon").glob("*/fan1_input"):
         fan = read_sys(p)
-    if fan and fan.isdigit():
-        s["fan_rpm"] = int(fan)
-
-    vm = psutil.virtual_memory()
-    s["ram"] = f"{vm.used / 2**30:.1f}/{vm.total / 2**30:.1f} GB ({vm.percent}%)"
-    sw = psutil.swap_memory()
-    s["swap"] = f"{sw.used / 2**30:.1f}/{sw.total / 2**30:.1f} GB"
-    du = psutil.disk_usage("/")
-    s["disk_root"] = f"{du.used / 2**30:.1f}/{du.total / 2**30:.1f} GB ({du.percent}%)"
-
-    bat = None
-    try:
-        bat = psutil.sensors_battery()
-    except Exception:
-        pass
-    if bat:
-        s["battery"] = f"{bat.percent:.0f}% {'(charging)' if bat.power_plugged else '(on battery)'}"
-    else:
-        s["battery"] = "not found"
-
+        if fan and fan.isdigit():
+            s["fan_rpm"] = int(fan)
+    du = shutil.disk_usage("/")
+    s["disk_root"] = f"{du.used / 2**30:.1f}/{du.total / 2**30:.1f} GB ({100 * du.used / du.total:.0f}%)"
     if IS_WIN:
-        out = run_quiet(["netsh", "wlan", "show", "interfaces"]) or ""
-        m = re.search(r"^\s*SSID\s*:\s*(.+)$", out, re.M)
-        s["wifi_ssid"] = m.group(1).strip() if m else None
+        _psutil_stats(s)
     else:
-        s["wifi_ssid"] = run_quiet(["iwgetid", "-r"]) or None
-    ips = {}
-    for iface, addrs in psutil.net_if_addrs().items():
-        if iface == "lo" or "Loopback" in iface:
-            continue
-        for a in addrs:
-            if a.family == socket.AF_INET and not a.address.startswith("169.254."):
-                ips[iface] = a.address
-    s["ip"] = ips
+        _linux_stats(s)
     return s
 
 
@@ -639,31 +724,86 @@ def gpio_tool(action, pin, value=None, pull="down"):
 # ───────────────────────────── voice ─────────────────────────────
 # Speech-to-text: Whisper on Groq (free key). Text-to-speech: Piper, fully offline.
 
-VOICE_DEPS_HINT = ("voice needs extra packages: run install.ps1 / install.sh again, or "
-                   "pip install numpy sounddevice piper-tts" + ("" if IS_WIN else " (and: sudo apt install libportaudio2)"))
 STT_MODEL = "whisper-large-v3-turbo"
-PIPER_VOICES = {  # language -> voice id on huggingface.co/rhasspy/piper-voices
+PIPER_VOICES = {  # optional nicer voices (64-bit only); id on huggingface.co/rhasspy/piper-voices
     "English": "en/en_US/lessac/medium/en_US-lessac-medium",
     "Russian": "ru/ru_RU/irina/medium/ru_RU-irina-medium",
 }
 _piper_cache = {}
 
 
-def record_wav(max_seconds=60, rate=16000):
-    """Record from the mic until Enter (send) or Esc (cancel). Returns WAV bytes or None."""
-    try:
-        import numpy as np
-        import sounddevice as sd
-    except (ImportError, OSError):
-        console.print(f"[{AMBER}]✗ {VOICE_DEPS_HINT}[/]")
+def _level(data):
+    a = array.array("h")
+    a.frombytes(data[: len(data) // 2 * 2][-3200:])
+    return sum(abs(x) for x in a[::4]) / max(len(a) // 4, 1) / 32768 if a else 0.0
+
+
+class Recorder:
+    """Mic capture. Linux: `arecord` (alsa-utils, on every Pi OS). Windows: sounddevice if installed."""
+
+    def __init__(self, rate=16000):
+        self.rate, self.data, self.levels = rate, bytearray(), deque([0.0] * 24, maxlen=24)
+        self.proc = self.stream = None
+
+    def start(self):
+        if not IS_WIN and shutil.which("arecord"):
+            self.proc = subprocess.Popen(["arecord", "-q", "-f", "S16_LE", "-r", str(self.rate), "-c", "1",
+                                          "-t", "raw"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            threading.Thread(target=self._pump, daemon=True).start()
+            return None
+        try:
+            import sounddevice as sd
+        except (ImportError, OSError):
+            return ("no recorder: install alsa-utils (sudo apt install alsa-utils)" if not IS_WIN
+                    else "voice input needs: pip install sounddevice (run install.ps1 again)")
+        self.stream = sd.RawInputStream(samplerate=self.rate, channels=1, dtype="int16",
+                                        callback=lambda d, f, t, s: self._add(bytes(d)))
+        self.stream.start()
         return None
+
+    def _pump(self):
+        while self.proc and self.proc.poll() is None:
+            chunk = self.proc.stdout.read(1600)
+            if not chunk:
+                break
+            self._add(chunk)
+
+    def _add(self, chunk):
+        self.data += chunk
+        self.levels.append(_level(chunk))
+
+    def stop(self):
+        if self.proc:
+            self.proc.terminate()
+            self.proc.wait(timeout=2)
+        if self.stream:
+            self.stream.stop()
+            self.stream.close()
+
+    def wav(self, max_seconds=60):
+        pcm = bytes(self.data[: self.rate * 2 * max_seconds])
+        if len(pcm) < self.rate * 2 * 0.4:
+            return None
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(self.rate)
+            w.writeframes(pcm)
+        return buf.getvalue()
+
+
+def record_wav():
+    """Record until Enter (send) or Esc (cancel). Returns WAV bytes or None."""
     flush_input()
-    chunks, levels = [], deque([0.0] * 24, maxlen=24)
-
-    def on_audio(indata, frames, t, status):
-        chunks.append(indata.copy())
-        levels.append(float(np.abs(indata).mean()) / 32768)
-
+    rec = Recorder()
+    try:
+        err = rec.start()
+    except Exception as e:
+        err = f"microphone error: {e}"
+    if err:
+        console.print(f"[{AMBER}]✗ {err}[/]")
+        return None
     kb = KeyBindings()
 
     @kb.add("enter")
@@ -683,31 +823,18 @@ def record_wav(max_seconds=60, rate=16000):
     def render():
         t = time.monotonic() - t0
         dot = "●" if int(t * 2) % 2 == 0 else "○"
-        wave_ = "".join(bars[min(8, int(lv * 120))] for lv in levels)
-        return [("class:rec", f" {dot} REC "), ("", f"{t:4.1f}s  "), ("class:meter", wave_),
+        meter = "".join(bars[min(8, int(lv * 120))] for lv in list(rec.levels))
+        return [("class:rec", f" {dot} REC "), ("", f"{t:4.1f}s  "), ("class:meter", meter),
                 ("class:hint", "   enter send · esc cancel")]
 
     app = Application(layout=Layout(Window(FormattedTextControl(render, show_cursor=False), height=1)),
                       key_bindings=kb, style=PT_STYLE, full_screen=False, erase_when_done=True,
-                      refresh_interval=0.07)
+                      refresh_interval=0.1)
     try:
-        with sd.InputStream(samplerate=rate, channels=1, dtype="int16", callback=on_audio):
-            ok = app.run()
-    except Exception as e:
-        console.print(f"[red]✗ microphone error: {e}[/]")
-        return None
-    if not ok or not chunks:
-        return None
-    audio = np.concatenate(chunks)[: rate * max_seconds]
-    if len(audio) < rate * 0.4:
-        return None
-    buf = io.BytesIO()
-    with wave.open(buf, "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(rate)
-        w.writeframes(audio.tobytes())
-    return buf.getvalue()
+        ok = app.run()
+    finally:
+        rec.stop()
+    return rec.wav() if ok else None
 
 
 def speakable(text):
@@ -731,41 +858,90 @@ def piper_voice(lang):
         base = f"https://huggingface.co/rhasspy/piper-voices/resolve/main/{vid}"
         with Thinking(f"Downloading {lang} voice (once, ~60 MB)"):
             for suffix in (".onnx.json", ".onnx"):
-                tmp = model.with_name(model.name.replace(".onnx", suffix) + ".part")
+                final = model.with_name(model.name.replace(".onnx", suffix))
+                tmp = final.with_name(final.name + ".part")
                 urllib.request.urlretrieve(base + suffix, tmp)
-                tmp.replace(model.with_name(model.name.replace(".onnx", suffix)))
+                tmp.replace(final)
     _piper_cache[vid] = PiperVoice.load(str(model))
     return _piper_cache[vid]
 
 
+def _play_wav(path, seconds):
+    """Play a WAV file and wait; ctrl+c stops it."""
+    if IS_WIN:
+        import winsound
+        winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC)
+        try:
+            time.sleep(seconds + 0.2)
+        except KeyboardInterrupt:
+            winsound.PlaySound(None, 0)
+        return
+    p = subprocess.Popen(["aplay", "-q", str(path)], stderr=subprocess.DEVNULL)
+    try:
+        p.wait()
+    except KeyboardInterrupt:
+        p.terminate()
+
+
+def _run_tts(cmd):
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        with Thinking("Speaking"):
+            p.wait()
+    except KeyboardInterrupt:
+        p.terminate()
+
+
 def speak(text):
+    """Piper if installed (best), else what the OS already has: espeak-ng on Linux, SAPI on Windows."""
     text = speakable(text)
     if not text:
-        return
-    try:
-        import numpy as np
-        import sounddevice as sd
-    except (ImportError, OSError):
-        console.print(f"[{AMBER}]✗ {VOICE_DEPS_HINT}[/]")
         return
     lang = "Russian" if re.search(r"[А-Яа-яЁё]", text) else "English"
     try:
         voice = piper_voice(lang)
-        with Thinking("Synthesizing"):
-            audio = np.concatenate([c.audio_int16_array for c in voice.synthesize(text)])
     except ImportError:
-        console.print(f"[{AMBER}]✗ {VOICE_DEPS_HINT}[/]")
-        return
+        voice = None
     except Exception as e:
-        console.print(f"[red]✗ speech failed: {e}[/]")
+        tool_out(f"piper voice unavailable ({str(e)[:80]}), using system voice", style=AMBER)
+        voice = None
+    if voice:
+        with Thinking("Synthesizing"):
+            pcm = b"".join(c.audio_int16_bytes for c in voice.synthesize(text))
+        rate = voice.config.sample_rate
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+            with wave.open(f, "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(rate)
+                w.writeframes(pcm)
+        try:
+            with Thinking("Speaking"):
+                _play_wav(f.name, len(pcm) / 2 / rate)
+        finally:
+            os.unlink(f.name)
         return
-    try:
-        with Thinking("Speaking"):
-            sd.play(audio, voice.config.sample_rate)
-            while sd.get_stream().active:
-                time.sleep(0.05)
-    except KeyboardInterrupt:
-        sd.stop()
+    if IS_WIN:
+        ps = ("Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+              "$v = $s.GetInstalledVoices() | ? { $_.VoiceInfo.Culture.Name -like '" +
+              ("ru*" if lang == "Russian" else "en*") + "' } | select -First 1; "
+              "if ($v) { $s.SelectVoice($v.VoiceInfo.Name) }; $s.Speak([Console]::In.ReadToEnd())")
+        p = subprocess.Popen(["powershell", "-NoProfile", "-Command", ps], stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+        p.stdin.write(text.encode("utf-8"))
+        p.stdin.close()
+        try:
+            with Thinking("Speaking"):
+                p.wait()
+        except KeyboardInterrupt:
+            p.terminate()
+        return
+    engine = shutil.which("espeak-ng") or shutil.which("espeak")
+    if not engine:
+        console.print(f"[{AMBER}]✗ no voice: sudo apt install espeak-ng[/]")
+        return
+    _run_tts([engine, "-v", "ru" if lang == "Russian" else "en-us", "-s", "160", text])
 
 
 # ───────────────────────────── learning ─────────────────────────────
@@ -971,8 +1147,7 @@ class Agent:
             self.cfg["provider"] = "groq"
         if not self.api_key() and self.provider != "custom":
             self.ask_key()
-        self.client = OpenAI(base_url=self.base_url or "http://localhost", api_key=self.api_key() or "none",
-                             timeout=120, max_retries=2)
+        self.client = LLM(self.base_url or "http://localhost", self.api_key() or "none")
 
     def setup_provider(self, name=None):
         """Provider → (base URL) → key → model, all inside the terminal."""
@@ -1094,33 +1269,27 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         for attempt in range(2):
             try:
                 with Thinking():
-                    r = self.client.chat.completions.create(
-                        model=self.model, messages=msgs, tools=TOOLS, tool_choice="auto", max_tokens=4096,
-                    )
-                return r.choices[0].message
-            except AuthenticationError:
-                console.print(f"[red]✗ Invalid API key.[/] Set a new one: [{PINK}]/key[/]")
-                return None
-            except NotFoundError:
-                console.print(f"[red]✗ Model '{self.model}' not found.[/] Pick another: [{PINK}]/model[/]")
-                return None
-            except RateLimitError:
-                console.print(f"[{AMBER}]✗ Rate limited. Wait a minute (or /clear to send fewer tokens).[/]")
-                return None
-            except BadRequestError as e:
+                    return self.client.chat(model=self.model, messages=msgs, tools=TOOLS, tool_choice="auto",
+                                            max_tokens=4096)
+            except APIError as e:
                 # Groq returns 400 'tool_use_failed' when a model emits a malformed tool call — retry once.
-                if attempt == 0 and "tool_use_failed" in str(e):
+                if e.status == 400 and attempt == 0 and "tool_use_failed" in e.message:
                     continue
-                console.print(f"[red]✗ Bad request:[/] {e}")
-                return None
-            except APIConnectionError:
-                if self.provider == "ollama":
+                if e.status == 401:
+                    console.print(f"[red]✗ Invalid API key.[/] Set a new one: [{PINK}]/key[/]")
+                elif e.status == 404:
+                    console.print(f"[red]✗ Model '{self.model}' not found.[/] Pick another: [{PINK}]/model[/]")
+                elif e.status == 429:
+                    console.print(f"[{AMBER}]✗ Rate limited. Wait a minute (or /clear to send fewer tokens).[/]")
+                elif e.status == 0 and self.provider == "ollama":
                     console.print("[red]✗ Ollama is not responding.[/] Start it: [cyan]sudo systemctl start ollama[/]")
-                else:
+                elif e.status == 0:
                     console.print(f"[red]✗ No connection.[/] Offline? Switch: [{PINK}]/provider[/] → ollama")
+                else:
+                    console.print(f"[red]✗ API error {e.status}:[/] {e.message[:300]}")
                 return None
-            except APIStatusError as e:
-                console.print(f"[red]✗ API error {e.status_code}:[/] {e.message}")
+            except (KeyError, IndexError, ValueError) as e:
+                console.print(f"[red]✗ Unexpected reply from the provider:[/] {e}")
                 return None
         return None
 
@@ -1135,26 +1304,29 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 msg = self.call_llm()
                 if msg is None:
                     return
-                content = msg.content
+                content = msg.get("content")
+                if isinstance(content, list):  # some providers return content parts
+                    content = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+                calls = msg.get("tool_calls") or []
                 if content and not CJK.search(text):
                     content = CJK.sub("", content)
                 entry = {"role": "assistant", "content": content or None}
-                if msg.tool_calls:
+                if calls:
                     entry["tool_calls"] = [
-                        {"id": tc.id, "type": "function",
-                         "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
-                        for tc in msg.tool_calls
+                        {"id": tc["id"], "type": "function",
+                         "function": {"name": tc["function"]["name"], "arguments": tc["function"].get("arguments") or "{}"}}
+                        for tc in calls
                     ]
                 self.messages.append(entry)
                 if content and content.strip():
                     say(content)
-                if not msg.tool_calls:
+                if not calls:
                     if self.cfg.get("speak") and content:
                         speak(content)
                     return
-                for tc in msg.tool_calls:
-                    result = self.exec_tool(tc.function.name, tc.function.arguments)
-                    self.messages.append({"role": "tool", "tool_call_id": tc.id, "content": clip(result)})
+                for tc in entry["tool_calls"]:
+                    result = self.exec_tool(tc["function"]["name"], tc["function"]["arguments"])
+                    self.messages.append({"role": "tool", "tool_call_id": tc["id"], "content": clip(result)})
             console.print(f"[{AMBER}]Too many steps in a row — paused. Say 'continue' to go on.[/]")
         except KeyboardInterrupt:
             self.repair()
@@ -1307,7 +1479,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         t = target.strip().strip('"')
         entries = desktop_entries()
         by_lower = {k.lower(): v for k, v in entries.items()}
-        entry = by_lower.get(t.lower().removesuffix(".desktop").removesuffix(".lnk"))
+        entry = by_lower.get(re.sub(r"\.(desktop|lnk)$", "", t.lower()))
         is_url = re.match(r"^[a-zA-Z][\w+.-]+:", t)  # 2+ chars so "C:\..." is not a URL
         if IS_WIN and (is_url or self.path(t).exists() or entry):
             what = entry["exec"] if entry else (t if is_url else str(self.path(t)))
@@ -1350,8 +1522,15 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         return res
 
     # -- voice / undo --
-    def talk(self):
-        wav = record_wav()
+    def talk(self, path=""):
+        if path:  # /talk some.wav — test voice input without a microphone
+            p = self.path(path.strip().strip('"'))
+            if not p.is_file():
+                console.print(f"[red]✗ no such file: {p}[/]")
+                return
+            wav, fname = p.read_bytes(), p.name
+        else:
+            wav, fname = record_wav(), "speech.wav"
         if not wav:
             return
         key = self.key_for("groq")
@@ -1360,9 +1539,8 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                           f"[{PINK}]liagent --key groq[/]")
             return
         try:
-            stt = OpenAI(base_url=PROVIDERS["groq"]["base_url"], api_key=key, timeout=60)
             with Thinking("Transcribing"):
-                text = stt.audio.transcriptions.create(file=("speech.wav", wav), model=STT_MODEL).text.strip()
+                text = LLM(PROVIDERS["groq"]["base_url"], key, timeout=60).transcribe(wav, STT_MODEL, fname)
         except Exception as e:
             console.print(f"[red]✗ transcription failed: {e}[/]")
             return
@@ -1395,9 +1573,9 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         ids = []
         try:
             with Thinking("Fetching models"):
-                ids = sorted(m.id.removeprefix("models/") for m in self.client.models.list())
+                ids = sorted(re.sub(r"^models/", "", m) for m in self.client.models())
         except Exception as e:
-            tool_out(f"could not fetch model list: {str(e)[:120]}", style=AMBER)
+            tool_out(f"could not fetch model list: {str(e)[:120] or type(e).__name__}", style=AMBER)
         skip = ("whisper", "tts", "guard", "playai", "orpheus", "embed", "distil", "image", "audio", "moderation")
         ids = [i for i in ids if not any(s in i.lower() for s in skip)] or ids
         typed = "✎ type a model name…"
@@ -1441,7 +1619,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             else:
                 tool_line("yolo off", "asking before actions again")
         elif cmd == "talk":
-            self.talk()
+            self.talk(arg)
         elif cmd == "speak":
             self.cfg["speak"] = not self.cfg.get("speak")
             save_config(self.cfg)

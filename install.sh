@@ -1,20 +1,31 @@
 #!/usr/bin/env bash
-# liagent installer for Raspberry Pi OS (Bookworm or newer)
+# liagent installer for Raspberry Pi OS — any Pi (Zero/1/2/3/4/5, 32- or 64-bit), Bullseye or newer.
+# Core needs only pure-Python packages; nothing has to be compiled.
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
-echo ">> system packages (venv, GPIO)"
+if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))'; then
+  echo "liagent needs Python 3.8+ (Raspberry Pi OS Bullseye or newer)."; exit 1
+fi
+
+echo ">> system packages"
 sudo apt-get update
-sudo apt-get install -y python3-venv python3-gpiozero python3-lgpio wireless-tools libportaudio2 || true
+# python3-rich / prompt-toolkit from apt save a pip download on slow Pis;
+# alsa-utils (arecord/aplay) + espeak-ng = voice without any heavy libraries.
+sudo apt-get install -y python3-venv python3-gpiozero python3-lgpio python3-rich python3-prompt-toolkit \
+  wireless-tools alsa-utils espeak-ng || \
+sudo apt-get install -y python3-venv python3-gpiozero alsa-utils espeak-ng || true
 
 echo ">> virtual environment"
-# --system-site-packages: so gpiozero/lgpio from apt are visible inside the venv
+# --system-site-packages: apt's gpiozero/lgpio/rich are visible inside the venv
 python3 -m venv --system-site-packages "$DIR/.venv"
-"$DIR/.venv/bin/pip" install --upgrade pip -q
-"$DIR/.venv/bin/pip" install -r "$DIR/requirements.txt" -q
+"$DIR/.venv/bin/pip" install -q -r "$DIR/requirements.txt"
 
-echo ">> voice (optional)"
-"$DIR/.venv/bin/pip" install -r "$DIR/requirements-voice.txt" -q || echo "   voice packages failed - everything else works"
+ARCH="$(uname -m)"
+if [ "$ARCH" = "aarch64" ] && [ "${LIAGENT_NO_PIPER:-0}" != "1" ]; then
+  echo ">> nicer offline voice (64-bit only, ~100 MB; skip with LIAGENT_NO_PIPER=1)"
+  "$DIR/.venv/bin/pip" install -q -r "$DIR/requirements-voice.txt" || echo "   piper failed - espeak-ng voice is used instead"
+fi
 
 echo ">> command 'liagent'"
 mkdir -p "$HOME/.local/bin"
@@ -32,6 +43,4 @@ fi
 echo
 echo "Done! Set your key:  liagent --key"
 echo "Run:                 liagent"
-echo "Offline mode (optional):"
-echo "  curl -fsSL https://ollama.com/install.sh | sh && ollama pull qwen2.5:3b"
-echo "  then inside liagent: /provider -> ollama"
+echo "Test voice without a mic:  /talk ~/deck-agent/samples/en_cpu_temp.wav"
