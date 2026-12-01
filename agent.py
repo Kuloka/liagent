@@ -48,7 +48,7 @@ from rich.table import Table
 from rich.text import Text
 
 NAME = "liagent"
-VERSION = "0.4"
+VERSION = "0.5"
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -162,11 +162,16 @@ VERBS = [
 COMMANDS = {
     "/model": "pick a model",
     "/provider": "switch provider + API key",
+    "/hud": "live system dashboard",
+    "/wifi": "scan & connect to Wi-Fi",
+    "/memory": "what it remembers about you",
     "/talk": "speak to it (or ctrl+space / F2)",
     "/speak": "read replies aloud on/off",
     "/learn": "quiz + your command cheatsheet",
     "/undo": "revert the last file change",
     "/theme": "change colors",
+    "/rain": "screensaver",
+    "/fx": "animations on/off",
     "/status": "system status",
     "/clear": "new conversation",
     "/yolo": "toggle auto-approve",
@@ -457,12 +462,22 @@ def choose_model(ids, current, title="Model"):
 CJK = re.compile(r"[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uff00-\uffef]+")
 
 
-def say(text):
+def _say_grid(body):
     g = Table.grid(padding=(0, 1))
     g.add_column(width=1, no_wrap=True)
     g.add_column()
-    g.add_row(Text("◆", style=ACCENT), Markdown(text))
-    console.print(g)
+    g.add_row(Text("◆", style=ACCENT), body)
+    return g
+
+
+def say(text):
+    if FX["on"] and console.is_terminal and len(text) < 4000:
+        steps = max(1, min(28, len(text) // 6))  # whole reveal stays under ~0.7 s
+        with Live(console=console, transient=True, auto_refresh=False) as live:
+            for k in range(1, steps + 1):
+                live.update(_say_grid(Text(text[: len(text) * k // steps] + "▌", style="grey85")), refresh=True)
+                time.sleep(0.024)
+    console.print(_say_grid(Markdown(text)))
 
 
 def tool_line(name, arg="", mark="◇", style=None):
@@ -589,6 +604,7 @@ class LLM:
     def __init__(self, base_url, api_key, timeout=120):
         self.base = (base_url or "").rstrip("/")
         self.key, self.timeout = api_key, timeout
+        self.last_headers, self.last_usage = {}, None
 
     def _request(self, path, body=None, data=None, content_type="application/json", retries=2):
         if body is not None:
@@ -602,7 +618,10 @@ class LLM:
         for attempt in range(retries + 1):
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    return json.loads(r.read().decode("utf-8"))
+                    res = json.loads(r.read().decode("utf-8"))
+                    self.last_headers = {k.lower(): v for k, v in r.headers.items()}
+                    self.last_usage = res.get("usage") if isinstance(res, dict) else None
+                    return res
             except urllib.error.HTTPError as e:
                 raw = e.read().decode("utf-8", "replace")
                 try:
@@ -1287,12 +1306,497 @@ if IS_WIN:  # no GPIO on a PC
     TOOLS = [t for t in TOOLS if t["function"]["name"] != "gpio"]
 
 
+# ───────────────────────────── memory ─────────────────────────────
+# Lasting facts about the user and their deck, injected into every system prompt.
+
+MEMORY_FILE = DATA_DIR / "memory.json"
+MAX_FACTS = 60
+
+
+def memory_load():
+    try:
+        return json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+
+
+def memory_save(facts):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    MEMORY_FILE.write_text(json.dumps(facts[-MAX_FACTS:], indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+TOOLS += [
+    fn("remember", "Save a lasting fact about the user, their device or their preferences, so you still know it in "
+                   "future sessions (e.g. 'LED is wired to GPIO17', 'screen is 5 inch 800x480', 'prefers short "
+                   "answers'). Only durable facts, not one-off tasks. Never save passwords or keys.",
+       {"facts": {"type": "array", "items": {"type": "string"},
+                  "description": "Every new fact from the message, one short sentence each, in the user's language"}},
+       ["facts"]),
+    fn("forget", "Delete remembered facts containing this text (the user says something changed or asks to forget).",
+       {"text": {"type": "string"}}, ["text"]),
+]
+
+
+# ───────────────────────────── live screens: shared bits ─────────────────────────────
+
+FX = {"on": True}  # animations; /fx toggles, off by default on single-core Pis
+
+
+class RawKeys:
+    """Non-blocking 'was any key pressed?' for full-screen views."""
+
+    def __enter__(self):
+        self.old = None
+        if not IS_WIN and sys.stdin.isatty():
+            import termios
+            import tty
+            self.fd = sys.stdin.fileno()
+            self.old = termios.tcgetattr(self.fd)
+            tty.setcbreak(self.fd)
+        return self
+
+    def __exit__(self, *exc):
+        if self.old is not None:
+            import termios
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+
+    def pressed(self):
+        if IS_WIN:
+            import msvcrt
+            hit = False
+            while msvcrt.kbhit():
+                msvcrt.getwch()
+                hit = True
+            return hit
+        import select
+        if select.select([sys.stdin], [], [], 0)[0]:
+            os.read(sys.stdin.fileno(), 64)
+            return True
+        return False
+
+    def wait(self, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            if self.pressed():
+                return True
+            time.sleep(0.04)
+        return False
+
+
+def run_text(cmd, timeout=15):
+    """Run a system tool and decode its output (Windows tools print in the OEM code page)."""
+    try:
+        extra = {"creationflags": subprocess.CREATE_NO_WINDOW} if IS_WIN else {}
+        r = subprocess.run(cmd, capture_output=True, timeout=timeout, **extra)
+    except (OSError, subprocess.SubprocessError):
+        return None, ""
+    enc = "oem" if IS_WIN else "utf-8"
+    return r.returncode, (r.stdout + r.stderr).decode(enc, errors="replace")
+
+
+def signal_bars(pct):
+    n = 0 if pct is None else 1 + min(3, int(pct) // 26)
+    return "▂▄▆█"[:n] + "·" * (4 - n)
+
+
+# ───────────────────────────── wi-fi ─────────────────────────────
+
+def wifi_current():
+    """(ssid, signal %) of the active connection."""
+    if IS_WIN:
+        _, out = run_text(["netsh", "wlan", "show", "interfaces"])
+        ssid = re.search(r"^\s*SSID\s*:\s*(.+)$", out, re.M)
+        sig = re.search(r":\s*(\d+)\s*%", out)
+        return (ssid.group(1).strip() if ssid else None), (int(sig.group(1)) if sig else None)
+    ssid = run_quiet(["iwgetid", "-r"]) or None
+    sig = None
+    for line in (read_sys("/proc/net/wireless") or "").splitlines()[2:]:
+        parts = line.split()
+        if len(parts) > 2:
+            sig = min(100, int(float(parts[2].rstrip(".")) * 100 / 70))
+    return ssid, sig
+
+
+def wifi_scan():
+    """[(ssid, signal, secured, in_use)] strongest first, or (None, error)."""
+    nets = {}
+    if IS_WIN:
+        _, now = run_text(["netsh", "wlan", "show", "interfaces"])
+        cur = re.search(r"^\s*SSID\s*:\s*(.+)$", now, re.M)
+        cur = cur.group(1).strip() if cur else None
+        code, out = run_text(["netsh", "wlan", "show", "networks", "mode=bssid"])
+        if code is None:
+            return None, "netsh not available"
+        for blk in re.split(r"^SSID \d+\s*:", out, flags=re.M)[1:]:
+            ssid = blk.splitlines()[0].strip()
+            sig = max([int(x) for x in re.findall(r":\s*(\d+)\s*%", blk)] or [0])
+            if ssid:
+                nets[ssid] = (ssid, sig, bool(re.search(r"WPA|WEP", blk)), ssid == cur)
+    else:
+        if not shutil.which("nmcli"):
+            return None, ("nmcli not found — this system doesn't use NetworkManager. "
+                          "Use: sudo raspi-config → System Options → Wireless LAN")
+        code, out = run_text(["nmcli", "-t", "-f", "IN-USE,SIGNAL,SECURITY,SSID", "device", "wifi", "list",
+                              "--rescan", "yes"], timeout=30)
+        if code != 0:
+            return None, out.strip()[:200] or "scan failed"
+        for line in out.splitlines():
+            parts = re.split(r"(?<!\\):", line, maxsplit=3)
+            if len(parts) < 4 or not parts[3]:
+                continue
+            ssid = parts[3].replace("\\:", ":")
+            sig = int(parts[1]) if parts[1].isdigit() else 0
+            if ssid not in nets or sig > nets[ssid][1]:
+                nets[ssid] = (ssid, sig, parts[2] not in ("", "--"), parts[0] == "*")
+    return sorted(nets.values(), key=lambda n: (not n[3], -n[1])), None
+
+
+def _xml(s):
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def wifi_connect(ssid, password=None):
+    """Returns (ok, message). The password goes straight to the OS — never to the AI."""
+    if IS_WIN:
+        _, profiles = run_text(["netsh", "wlan", "show", "profiles"])
+        known = re.search(rf":\s*{re.escape(ssid)}\s*$", profiles, re.M)
+        if not known:
+            auth = ("<authEncryption><authentication>WPA2PSK</authentication><encryption>AES</encryption>"
+                    "<useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType>"
+                    f"<protected>false</protected><keyMaterial>{_xml(password)}</keyMaterial></sharedKey>"
+                    if password else "<authEncryption><authentication>open</authentication><encryption>none"
+                                     "</encryption><useOneX>false</useOneX></authEncryption>")
+            xml = (f'<?xml version="1.0"?><WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">'
+                   f"<name>{_xml(ssid)}</name><SSIDConfig><SSID><name>{_xml(ssid)}</name></SSID></SSIDConfig>"
+                   "<connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security>"
+                   f"{auth}</security></MSM></WLANProfile>")
+            with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False, encoding="utf-8") as f:
+                f.write(xml)
+            try:
+                code, out = run_text(["netsh", "wlan", "add", "profile", f"filename={f.name}", "user=current"])
+            finally:
+                os.unlink(f.name)
+            if code != 0:
+                return False, out.strip()[:200]
+        code, out = run_text(["netsh", "wlan", "connect", f"name={ssid}", f"ssid={ssid}"])
+        if code != 0:
+            return False, out.strip()[:200]
+        for _ in range(12):
+            time.sleep(1)
+            if wifi_current()[0] == ssid:
+                return True, f"connected to {ssid}"
+        return False, "the network did not accept the connection (wrong password?)"
+    cmd = ["nmcli", "device", "wifi", "connect", ssid] + (["password", password] if password else [])
+    code, out = run_text(cmd, timeout=45)
+    if code != 0 and "not authorized" in out.lower():
+        code, out = run_text(["sudo", "-n"] + cmd, timeout=45)
+    return code == 0, out.strip().splitlines()[-1][:200] if out.strip() else ("ok" if code == 0 else "failed")
+
+
+def wifi_known(ssid):
+    if IS_WIN:
+        _, profiles = run_text(["netsh", "wlan", "show", "profiles"])
+        return bool(re.search(rf":\s*{re.escape(ssid)}\s*$", profiles, re.M))
+    _, out = run_text(["nmcli", "-t", "-f", "NAME", "connection", "show"])
+    return ssid in out.splitlines()
+
+
+def wifi_disconnect():
+    if IS_WIN:
+        return run_text(["netsh", "wlan", "disconnect"])[0] == 0
+    _, devs = run_text(["nmcli", "-t", "-f", "DEVICE,TYPE", "device"])
+    dev = next((d.split(":")[0] for d in devs.splitlines() if d.endswith(":wifi")), "wlan0")
+    code, out = run_text(["nmcli", "device", "disconnect", dev])
+    if code != 0 and "not authorized" in out.lower():
+        code, _ = run_text(["sudo", "-n", "nmcli", "device", "disconnect", dev])
+    return code == 0
+
+
+def wifi_menu():
+    while True:
+        with Thinking("Scanning the airwaves"):
+            nets, err = wifi_scan()
+        if err:
+            console.print(f"[{WARN}]✗ {err}[/]")
+            return
+        opts = [f"{signal_bars(s)} {s:>3}%  {ssid}" + ("  · wpa" if sec else "  · open") +
+                ("   ✓ connected" if cur else "") for ssid, s, sec, cur in nets]
+        opts += ["↻ rescan", "⏏ disconnect"]
+        c = choose(opts, title=f"Wi-Fi · {len(nets)} networks",
+                   hint="↑↓ move · enter connect · esc close · the password never goes to the AI")
+        if c is None:
+            return
+        if c == len(nets):
+            continue
+        if c == len(nets) + 1:
+            tool_line("Wi-Fi", "disconnected" if wifi_disconnect() else "could not disconnect", mark="⏏")
+            return
+        ssid, _, secured, current = nets[c]
+        if current:
+            tool_out(f"already connected to {ssid}")
+            return
+        password = None
+        if secured and not wifi_known(ssid):
+            password = text_input(f"password for {ssid}", password=True)
+            if not password:
+                return
+        with Thinking(f"Connecting to {ssid}"):
+            ok, msg = wifi_connect(ssid, password)
+        tool_line("Wi-Fi", msg, mark="✓" if ok else "✗", style="green" if ok else "red")
+        return
+
+
+# ───────────────────────────── HUD ─────────────────────────────
+
+SPARK = "▁▂▃▄▅▆▇█"
+
+
+def _spark(vals, lo, hi, style):
+    out = Text()
+    for v in vals:
+        out.append(SPARK[max(0, min(7, int((v - lo) / max(hi - lo, 1e-9) * 7.99)))], style=style)
+    return out
+
+
+def _bar(frac, width=22, high_is_good=False):
+    frac = max(0.0, min(1.0, frac))
+    n = int(round(frac * width))
+    level = (1 - frac) if high_is_good else frac
+    col = "green" if level < 0.6 else WARN if level < 0.85 else "red"
+    return Text("█" * n, style=col) + Text("░" * (width - n), style="grey23")
+
+
+def _rate(b):
+    for unit in ("B", "KB", "MB", "GB"):
+        if b < 1024 or unit == "GB":
+            return f"{b:.0f} {unit}/s" if unit == "B" else f"{b:.1f} {unit}/s"
+        b /= 1024
+
+
+class Sampler:
+    def __init__(self):
+        self._cpu = self._net = None
+        self._wifi = (0.0, (None, None))
+
+    def cpu(self):
+        if IS_WIN:
+            try:
+                import psutil
+                return psutil.cpu_percent(None)
+            except ImportError:
+                return 0.0
+        idle, total = _cpu_times()
+        prev, self._cpu = self._cpu, (idle, total)
+        return 0.0 if not prev else max(0.0, 100 * (1 - (idle - prev[0]) / max(total - prev[1], 1)))
+
+    def net(self):
+        now = time.monotonic()
+        rx = tx = 0
+        if IS_WIN:
+            try:
+                import psutil
+                c = psutil.net_io_counters()
+                rx, tx = c.bytes_recv, c.bytes_sent
+            except ImportError:
+                pass
+        else:
+            for line in (read_sys("/proc/net/dev") or "").splitlines()[2:]:
+                name, _, data = line.partition(":")
+                f = data.split()
+                if name.strip() != "lo" and len(f) >= 9:
+                    rx, tx = rx + int(f[0]), tx + int(f[8])
+        prev, self._net = self._net, (now, rx, tx)
+        if not prev:
+            return 0.0, 0.0
+        dt = max(now - prev[0], 1e-3)
+        return max(0, rx - prev[1]) / dt, max(0, tx - prev[2]) / dt
+
+    def mem(self):
+        if IS_WIN:
+            try:
+                import psutil
+                vm = psutil.virtual_memory()
+                return vm.used / 2**30, vm.total / 2**30
+            except ImportError:
+                return 0.0, 1.0
+        mem = {}
+        for line in (read_sys("/proc/meminfo") or "").splitlines():
+            k, _, v = line.partition(":")
+            mem[k] = int(v.split()[0]) / 2**20 if v.strip() else 0
+        total = mem.get("MemTotal", 1) or 1
+        return total - mem.get("MemAvailable", 0), total
+
+    @staticmethod
+    def temp():
+        t = read_sys("/sys/class/thermal/thermal_zone0/temp")
+        return int(t) / 1000 if t and t.isdigit() else None
+
+    @staticmethod
+    def battery():
+        if IS_WIN:
+            try:
+                import psutil
+                b = psutil.sensors_battery()
+                return (b.percent, "charging" if b.power_plugged else "on battery") if b else None
+            except Exception:
+                return None
+        for ps in Path("/sys/class/power_supply").glob("*"):
+            cap = read_sys(ps / "capacity")
+            if read_sys(ps / "type") == "Battery" and cap and cap.isdigit():
+                return int(cap), (read_sys(ps / "status") or "").lower()
+        return None
+
+    def wifi(self):
+        if time.monotonic() - self._wifi[0] > 5:
+            self._wifi = (time.monotonic(), wifi_current())
+        return self._wifi[1]
+
+
+def hud():
+    s = Sampler()
+    info = system_status()
+    hist = {k: deque(maxlen=36) for k in ("cpu", "temp", "net")}
+    s.cpu()
+    s.net()
+    t0, up0 = time.monotonic(), info.get("uptime_min") or 0
+
+    def frame():
+        cpu, (rx, tx), temp = s.cpu(), s.net(), s.temp()
+        hist["cpu"].append(cpu)
+        hist["net"].append(rx + tx)
+        g = Table.grid(padding=(0, 2))
+        g.add_column(style=f"bold {ACCENT2}", no_wrap=True, width=5)
+        g.add_column(no_wrap=True)
+        ccol = "green" if cpu < 60 else WARN if cpu < 85 else "red"
+        g.add_row("CPU", Text(f"{cpu:5.1f}%  ", style=f"bold {ccol}") + _spark(hist["cpu"], 0, 100, ACCENT) +
+                  Text(f"  {info.get('cpu_mhz') or ''}{' MHz' if info.get('cpu_mhz') else ''}", style=FAINT))
+        if temp is not None:
+            hist["temp"].append(temp)
+            tcol = "green" if temp < 60 else WARN if temp < 75 else "red"
+            g.add_row("TEMP", Text(f"{temp:5.1f}°C ", style=f"bold {tcol}") + _spark(hist["temp"], 30, 85, tcol))
+        used, total = s.mem()
+        g.add_row("RAM", _bar(used / total) + Text(f"  {used:.1f}/{total:.1f} GB", style=DIM))
+        du = shutil.disk_usage("/")
+        g.add_row("DISK", _bar(du.used / du.total) + Text(f"  {du.used / 2**30:.0f}/{du.total / 2**30:.0f} GB",
+                                                           style=DIM))
+        bat = s.battery()
+        if bat:
+            g.add_row("BAT", _bar(bat[0] / 100, high_is_good=True) + Text(f"  {bat[0]:.0f}% {bat[1]}", style=DIM))
+        peak = max(hist["net"]) or 1
+        g.add_row("NET", Text(f"↓ {_rate(rx):>10}  ↑ {_rate(tx):>10}  ", style="bold") +
+                  _spark(hist["net"], 0, peak, GLOW))
+        ssid, sig = s.wifi()
+        g.add_row("WIFI", Text(f"{ssid}  {signal_bars(sig)} {sig if sig is not None else '?'}%", style="bold")
+                  if ssid else Text("not connected", style=DIM))
+        if info.get("ip"):
+            g.add_row("IP", Text("  ".join(f"{k} {v}" for k, v in list(info["ip"].items())[:3]), style=DIM))
+        up = up0 + int((time.monotonic() - t0) / 60)
+        load = "  load " + " ".join(f"{x:.2f}" for x in os.getloadavg()) if hasattr(os, "getloadavg") else ""
+        g.add_row("UP", Text(f"{up // 1440}d {up % 1440 // 60}h {up % 60}m{load}", style=DIM))
+        if info.get("throttled"):
+            bad = info["throttled"]["undervoltage_now"] or info["throttled"]["throttled_now"]
+            g.add_row("PWR", Text("UNDER-VOLTAGE / THROTTLED" if bad else "ok", style="bold red" if bad else "green"))
+        title = gradient(" LIAGENT HUD ") + Text(f" {info.get('hostname', '')} · {datetime.now():%H:%M:%S} ",
+                                                  style=DIM)
+        return Panel(g, title=title, title_align="left", subtitle=Text(" any key to exit ", style=FAINT),
+                     subtitle_align="right", box=box.ROUNDED, border_style=BORDER, padding=(1, 2), expand=False)
+
+    with RawKeys() as keys, Live(frame(), console=console, screen=True, auto_refresh=False) as live:
+        try:
+            while not keys.wait(1.0):
+                live.update(frame(), refresh=True)
+        except KeyboardInterrupt:
+            pass
+
+
+# ───────────────────────────── eye candy ─────────────────────────────
+
+RAIN_CHARS = "0123456789ABCDEF<>/\\|{}[]=+*#$%&@:;"
+
+
+def rain():
+    fps = 15 if (os.cpu_count() or 1) > 1 else 6
+    w, h = console.size.width, console.size.height - 1
+    heads = [random.randint(-h, h) for _ in range(w)]
+    speed = [random.choice((1, 1, 1, 2)) for _ in range(w)]
+    trail = [random.randint(5, max(6, h * 2 // 3)) for _ in range(w)]
+    cells = [[random.choice(RAIN_CHARS) for _ in range(w)] for _ in range(h)]
+    fade = [blend(ACCENT, "#000000", k / 14) for k in range(12)]
+    with RawKeys() as keys, Live(console=console, screen=True, auto_refresh=False) as live:
+        try:
+            while not keys.pressed():
+                rows = []
+                for y in range(h):
+                    t, gap = Text(no_wrap=True, overflow="crop"), 0
+                    for x in range(w):
+                        d = heads[x] - y
+                        if 0 <= d < trail[x]:
+                            if gap:
+                                t.append(" " * gap)
+                                gap = 0
+                            t.append(cells[y][x], "bold white" if d == 0 else fade[min(11, d * 12 // trail[x])])
+                        else:
+                            gap += 1
+                    rows.append(t)
+                live.update(Text("\n").join(rows), refresh=True)
+                for x in range(w):
+                    heads[x] += speed[x]
+                    if heads[x] - trail[x] > h:
+                        heads[x], trail[x] = random.randint(-h // 2, 0), random.randint(5, max(6, h * 2 // 3))
+                for _ in range(max(1, w // 4)):
+                    cells[random.randrange(h)][random.randrange(w)] = random.choice(RAIN_CHARS)
+                time.sleep(1 / fps)
+        except KeyboardInterrupt:
+            pass
+
+
+def plural(n, word):
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def boot_sequence(agent):
+    """Glitchy logo decode + boot checklist. Skipped with /fx off or when not on a terminal."""
+    if FX["on"] and console.is_terminal:
+        noise = "░▒▓█▀▄■◆"
+        with Live(console=console, transient=True, auto_refresh=False) as live:
+            for f in range(15):
+                p = f / 14
+                frame = []
+                for line in LOGO:
+                    t, n = Text("  "), max(len(line) - 1, 1)
+                    for i, ch in enumerate(line):
+                        col = blend(ACCENT, GLOW, i / n)
+                        if ch == " " or random.random() < p:
+                            t.append(ch, f"bold {col}")
+                        else:
+                            t.append(random.choice(noise), random.choice((col, "grey35", "white")))
+                    frame.append(t)
+                live.update(Text("\n").join(frame), refresh=True)
+                time.sleep(0.035)
+    welcome(agent)
+    checks = [("neural link", f"{agent.provider} · {agent.model}"),
+              ("tools", "shell · files · apps · " + ("" if IS_WIN else "gpio · ") + "voice · wifi"),
+              ("memory", plural(len(memory_load()), "fact")),
+              ("learned", plural(len(learned()), "command"))]
+    for name, val in checks:
+        console.print(Text.assemble(("  [ ", FAINT), ("OK", "bold green"), (" ] ", FAINT),
+                                    (f"{name:<12}", ACCENT2), (val, DIM)))
+        if FX["on"]:
+            time.sleep(0.06)
+    console.print()
+
+
+
 # ───────────────────────────── agent ─────────────────────────────
 
 class Agent:
     def __init__(self):
         self.cfg = load_config()
         apply_theme(self.cfg.get("theme", "ember"))
+        FX["on"] = self.cfg.get("fx", (os.cpu_count() or 1) > 1)
+        self.tokens = 0       # tokens used this session
+        self.ctx = 0          # size of the last prompt
+        self.tpm = None       # (remaining, limit) tokens/minute from rate-limit headers
         self.messages = []
         self.allowed = set()  # "don't ask again" keys for this session
         self.undo_stack = []  # (path, previous bytes or None if the file was new)
@@ -1366,12 +1870,27 @@ class Agent:
         tool_line("provider", f"{self.provider} · {self.base_url}")
         self.pick_model()
 
+    def count_tokens(self):
+        u = self.client.last_usage or {}
+        self.tokens += int(u.get("total_tokens") or 0)
+        self.ctx = int(u.get("prompt_tokens") or self.ctx)
+        h = self.client.last_headers
+        rem, lim = h.get("x-ratelimit-remaining-tokens"), h.get("x-ratelimit-limit-tokens")
+        self.tpm = (int(rem), int(lim)) if rem and lim and rem.isdigit() and lim.isdigit() else None
+
     def toolbar(self):
         parts = [("class:bottom-toolbar", f" {self.provider} · "), ("class:bottom-toolbar.accent", self.model)]
         if self.cfg.get("auto_approve"):
             parts.append(("class:bottom-toolbar.warn", "  ⚡ yolo"))
         if self.cfg.get("speak"):
             parts.append(("class:bottom-toolbar.accent", "  ♪ speak"))
+        if self.tokens:
+            fmt = lambda n: f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+            tok = f"  ◈ {fmt(self.tokens)} tok · ctx {fmt(self.ctx)}"
+            if self.tpm:
+                tok += f" · {fmt(self.tpm[0])}/{fmt(self.tpm[1])} per min"
+            low = self.tpm and self.tpm[0] < self.tpm[1] * 0.2
+            parts.append(("class:bottom-toolbar.warn" if low else "class:bottom-toolbar", tok))
         parts.append(("class:bottom-toolbar", f"   {short_path(self.cwd)}   / commands"))
         return parts
 
@@ -1387,6 +1906,15 @@ class Agent:
                     return "English"
                 return None
         return None
+
+    @staticmethod
+    def memory_block():
+        facts = memory_load()
+        rule = ("\n- When the user tells you a lasting fact about themselves, their device or their preferences, "
+                "save it with the remember tool (briefly mention it). Use forget when a fact becomes wrong.")
+        if not facts:
+            return rule
+        return rule + "\n\nWhat you remember from earlier sessions:\n" + "\n".join(f"- {f['text']}" for f in facts)
 
     def system_prompt(self):
         head = (f"User: {getpass.getuser()}, host: {socket.gethostname()}. Now: {datetime.now():%Y-%m-%d %H:%M}. "
@@ -1417,7 +1945,7 @@ No admin rights - if needed, tell the user. Install apps with
 `winget install --id <id> -e --accept-source-agreements --accept-package-agreements`.
 To open an app: list_apps, then open_app with the id. Files, folders, URLs and `ms-settings:` also go to open_app.
 The user is learning Linux / Raspberry Pi: answer questions about them, but commands here are PowerShell.
-{common}"""
+{common}{self.memory_block()}"""
         return f"""You are {NAME}, an AI agent in the terminal of a home-built cyberdeck running on a Raspberry Pi 5.
 OS: Raspberry Pi OS (Debian), Wayland desktop. {head}
 The user is new to Linux: explain new concepts in one simple sentence.
@@ -1425,7 +1953,7 @@ Install software with `sudo apt install -y ...` (use `apt-cache search` first if
 Non-interactive commands only: `top -bn1`, `apt -y`, `systemctl --no-pager`, `journalctl --no-pager -n 50`.
 To open an app: list_apps, then open_app with the id. Files and URLs also go to open_app.
 GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that pins are 3.3 V, not 5 V.
-{common}"""
+{common}{self.memory_block()}"""
 
     # -- history --
     def trimmed(self):
@@ -1454,8 +1982,10 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         for attempt in range(2):
             try:
                 with Thinking():
-                    return self.client.chat(model=self.model, messages=msgs, tools=TOOLS, tool_choice="auto",
-                                            max_tokens=4096)
+                    msg = self.client.chat(model=self.model, messages=msgs, tools=TOOLS, tool_choice="auto",
+                                           max_tokens=4096)
+                self.count_tokens()
+                return msg
             except APIError as e:
                 # Groq returns 400 'tool_use_failed' when a model emits a malformed tool call — retry once.
                 if e.status == 400 and attempt == 0 and "tool_use_failed" in e.message:
@@ -1706,6 +2236,56 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         tool_line("GPIO", res)
         return res
 
+    def tool_remember(self, facts=None, fact=None):
+        new = [facts] if isinstance(facts, str) else list(facts or [])
+        new += [fact] if fact else []
+        stored = memory_load()
+        known = {f["text"].lower() for f in stored}
+        saved = []
+        for item in (str(x).strip() for x in new):
+            if item and item.lower() not in known:
+                stored.append({"text": item, "date": datetime.now().strftime("%Y-%m-%d")})
+                known.add(item.lower())
+                saved.append(item)
+                tool_line("Remember", item, mark="✦", style=ACCENT2)
+        memory_save(stored)
+        return f"Saved {len(saved)} fact(s): {saved}" if saved else "Nothing new to save."
+
+    def tool_forget(self, text):
+        facts = memory_load()
+        keep = [f for f in facts if text.lower() not in f["text"].lower()]
+        memory_save(keep)
+        tool_line("Forget", f"'{text}' · {len(facts) - len(keep)} removed", mark="✧", style=ACCENT2)
+        return f"Removed {len(facts) - len(keep)} fact(s)."
+
+    def memory_menu(self):
+        facts = memory_load()
+        if facts:
+            g = Table.grid(padding=(0, 2))
+            g.add_column(style=ACCENT2, no_wrap=True)
+            g.add_column()
+            g.add_column(style=FAINT, no_wrap=True)
+            for i, f in enumerate(facts, 1):
+                g.add_row(f"{i}.", f["text"], f.get("date", ""))
+            console.print(g)
+        else:
+            tool_out("empty — tell it things like \"my LED is on GPIO17\" and it will remember")
+        c = choose(["Add a fact", "Forget one", "Forget everything", "Close"],
+                   title=f"Memory · {len(facts)} fact{'s' if len(facts) != 1 else ''}")
+        if c == 0:
+            fact = text_input("fact")
+            if fact:
+                self.tool_remember([fact])
+        elif c == 1 and facts:
+            i = choose([f["text"][:70] for f in facts], title="Forget which?")
+            if i is not None:
+                tool_line("Forget", facts[i]["text"], mark="✧", style=ACCENT2)
+                memory_save(facts[:i] + facts[i + 1:])
+        elif c == 2 and facts:
+            if choose(["Yes, forget everything", "No"], title="Forget all facts?") == 0:
+                memory_save([])
+                tool_line("Memory", "cleared", mark="✧", style=ACCENT2)
+
     # -- voice / undo --
     def talk(self, path=""):
         if path:  # /talk some.wav — test voice input without a microphone
@@ -1800,6 +2380,19 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 tool_line("yolo ON", "actions run without asking", mark="⚡", style=WARN)
             else:
                 tool_line("yolo off", "asking before actions again")
+        elif cmd == "hud":
+            hud()
+        elif cmd == "wifi":
+            wifi_menu()
+        elif cmd == "memory":
+            self.memory_menu()
+        elif cmd == "rain":
+            rain()
+        elif cmd == "fx":
+            FX["on"] = not FX["on"]
+            self.cfg["fx"] = FX["on"]
+            save_config(self.cfg)
+            tool_line("fx", "animations on" if FX["on"] else "animations off (lighter for slow Pis)", mark="✦")
         elif cmd == "talk":
             self.talk(arg)
         elif cmd == "speak":
@@ -1878,7 +2471,7 @@ def main():
         prompt_key(cfg, provider)
         return
     agent = Agent()
-    welcome(agent)
+    boot_sequence(agent)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     keys = KeyBindings()
 

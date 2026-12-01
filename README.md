@@ -20,6 +20,11 @@ It can:
 - **learn Linux as you go**: every command it runs for you is saved with a one-line explanation.
   `/learn` shows your cheatsheet and quizzes you on it, mixed with Linux basics
 - **/undo**: revert the last file it wrote or created
+- **memory**: tell it lasting facts ("my LED is on GPIO17") and it remembers them across sessions; `/memory` to view or forget
+- **/hud**: full-screen live dashboard — CPU and temperature graphs, RAM, disk, battery, network speed, Wi-Fi signal
+- **/wifi**: scan networks and connect from a menu; the password goes to the OS, never to the AI
+- **token meter** in the status bar: tokens used, context size, and the provider's per-minute limit
+- **eye candy**: glitchy boot sequence, typewriter replies, `/rain` screensaver, `/theme` colors; `/fx` turns animations off
 
 Brain: any OpenAI-compatible provider — Groq (default), Cerebras, Gemini, OpenRouter, Mistral, OpenAI,
 DeepSeek, a custom URL, or Ollama for fully offline use. Switch with `/provider`; it asks for the key in the terminal.
@@ -62,6 +67,11 @@ Type `/` to get the menu.
 | `/speak` | read replies aloud on/off |
 | `/learn` | quiz + your command cheatsheet |
 | `/undo` | revert the last file change |
+| `/hud` | live system dashboard |
+| `/wifi` | scan and connect to Wi-Fi |
+| `/memory` | what it remembers about you |
+| `/rain` | screensaver (any key exits) |
+| `/fx` | animations on/off |
 | `/theme` | colors: ember, matrix, amber, ice, blood, mono, neon (live preview) |
 | `/status` | system status, no AI involved |
 | `/clear` | new conversation |
