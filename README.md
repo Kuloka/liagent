@@ -75,6 +75,7 @@ Type `/` to get the menu.
 | `/memory` | what it remembers about you |
 | `/rain` | screensaver (any key exits) |
 | `/fx` | animations on/off |
+| `/icons` | language icons: emoji, Nerd Font logos, or plain colored tags |
 | `/theme` | colors: ember, matrix, amber, ice, blood, mono, neon (live preview) |
 | `/status` | system status, no AI involved |
 | `/clear` | new conversation |

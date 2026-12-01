@@ -174,6 +174,7 @@ COMMANDS = {
     "/theme": "change colors",
     "/rain": "screensaver",
     "/fx": "animations on/off",
+    "/icons": "language icons: emoji / nerd font / badge",
     "/status": "system status",
     "/clear": "new conversation",
     "/yolo": "toggle auto-approve",
@@ -517,9 +518,29 @@ LANGS = {  # extension -> (badge text, background, foreground) — GitHub's lang
 }
 
 
+# Language "logos": emoji work in most modern terminals; Nerd Font glyphs are the real logos
+# but need a Nerd Font (e.g. "CaskaydiaCove Nerd Font") set in the terminal. /icons switches.
+EMOJI = {"py": "🐍", "js": "🟨", "mjs": "🟨", "jsx": "⚛️", "ts": "🔷", "tsx": "⚛️", "html": "🌐", "css": "🎨",
+         "sh": "🐚", "bash": "🐚", "ps1": "🐚", "c": "⚙️", "h": "⚙️", "cpp": "⚙️", "rs": "🦀", "go": "🐹",
+         "java": "☕", "json": "📦", "md": "📝", "yml": "🔧", "yaml": "🔧", "toml": "🔧", "ini": "🔧", "cfg": "🔧",
+         "lua": "🌙", "rb": "💎", "php": "🐘", "ino": "🔌", "sql": "🗄️", "txt": "📄"}
+NERD = {"py": "", "js": "", "mjs": "", "jsx": "", "ts": "", "tsx": "",
+        "html": "", "css": "", "sh": "", "bash": "", "ps1": "", "c": "",
+        "h": "", "cpp": "", "rs": "", "go": "", "java": "", "json": "",
+        "md": "", "lua": "", "rb": "", "php": "", "sql": ""}
+ICONS = {"style": "emoji" if IS_WIN else "badge"}
+
+
 def lang_badge(name):
     ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
     label, bg, fg = LANGS.get(ext, (ext[:4] or "file", "#3a3a3a", "#dddddd"))
+    style = ICONS["style"]
+    if style == "emoji":
+        return Text(EMOJI.get(ext, "📄")) + Text(f" {label}", style=f"bold {bg if bg != '#3a3a3a' else fg}")
+    if style == "nerd":
+        r, g, b = (int(bg[i:i + 2], 16) for i in (1, 3, 5))
+        color = bg if (0.299 * r + 0.587 * g + 0.114 * b) > 110 else fg  # keep it readable on a dark terminal
+        return Text(NERD.get(ext, ""), style=f"bold {color}") + Text(f" {label}", style=f"bold {color}")
     return Text(f" {label} ", style=f"bold {fg} on {bg}")
 
 
@@ -1914,6 +1935,7 @@ class Agent:
         self.cfg = load_config()
         apply_theme(self.cfg.get("theme", "ember"))
         FX["on"] = self.cfg.get("fx", (os.cpu_count() or 1) > 1)
+        ICONS["style"] = self.cfg.get("icons", ICONS["style"])
         self.tokens = 0       # tokens used this session
         self.ctx = 0          # size of the last prompt
         self.tpm = None       # (remaining, limit) tokens/minute from rate-limit headers
@@ -2546,6 +2568,26 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             self.memory_menu()
         elif cmd == "rain":
             rain()
+        elif cmd == "icons":
+            styles = ["emoji", "nerd", "badge"]
+            sample = ["snake.py", "app.js", "main.rs", "run.sh", "index.html", "Main.java"]
+            labels = {"emoji": "emoji      🐍 🟨 🦀 🐚 🌐 ☕",
+                      "nerd": "nerd font          (real logos; needs a Nerd Font)",
+                      "badge": "badge      [py] [js] [rs] — plain colored tags, work everywhere"}
+            c = choose([labels[s] for s in styles], title="Language icons",
+                       start=styles.index(ICONS["style"]) if ICONS["style"] in styles else 0,
+                       hint="↑↓ move · enter select · if a row shows boxes, your font lacks those glyphs")
+            if c is None:
+                return
+            ICONS["style"] = self.cfg["icons"] = styles[c]
+            save_config(self.cfg)
+            row = Text("  ")
+            for f in sample:
+                row += lang_badge(f) + Text("   ")
+            console.print(row)
+            if styles[c] == "nerd":
+                tool_out("install a Nerd Font and pick it in your terminal settings: https://www.nerdfonts.com "
+                         "(e.g. CaskaydiaCove Nerd Font)")
         elif cmd == "fx":
             FX["on"] = not FX["on"]
             self.cfg["fx"] = FX["on"]
