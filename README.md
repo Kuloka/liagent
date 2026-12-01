@@ -11,6 +11,11 @@ It can:
 - **read and write files**
 - **open apps, files and websites** on screen ("open the browser", "open my Downloads")
 - **GPIO**: read buttons, switch/blink LEDs, PWM
+- **voice**: press `ctrl+space` (or `F2`, or `/talk`), speak, press Enter. `/speak` reads replies aloud
+  with an offline voice (Piper; English and Russian voices download on first use)
+- **learn Linux as you go**: every command it runs for you is saved with a one-line explanation.
+  `/learn` shows your cheatsheet and quizzes you on it, mixed with Linux basics
+- **/undo**: revert the last file it wrote or created
 
 Brain: any OpenAI-compatible provider — Groq (default), Cerebras, Gemini, OpenRouter, Mistral, OpenAI,
 DeepSeek, a custom URL, or Ollama for fully offline use. Switch with `/provider`; it asks for the key in the terminal.
@@ -49,6 +54,10 @@ Type `/` to get the menu.
 |---|---|
 | `/model` | pick a model from a list |
 | `/provider` | switch provider, enter its key, pick a model |
+| `/talk` | voice input (also `ctrl+space` / `F2` on an empty prompt) |
+| `/speak` | read replies aloud on/off |
+| `/learn` | quiz + your command cheatsheet |
+| `/undo` | revert the last file change |
 | `/status` | system status, no AI involved |
 | `/clear` | new conversation |
 | `/yolo` | run actions without asking (careful) |
@@ -71,4 +80,6 @@ Then `/provider` → ollama. On a Pi 5 it is slower and less smart than Groq, bu
 - GPIO uses BCM numbering (GPIO17 = physical pin 11). Pins are 3.3 V; use a 220–330 Ω resistor for an LED.
   Pins are reset when liagent exits.
 - The agent replies in the language you write in.
+- Voice input uses Whisper on Groq, so it needs a Groq key (`liagent --key groq`) even if you chat via another
+  provider. Voice output is fully offline. Voice packages are optional; if they fail to install, the rest works.
 - Free Groq has a tokens-per-minute limit. If you see "rate limited", wait a bit or `/clear`.

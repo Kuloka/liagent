@@ -8,6 +8,10 @@ python -m venv "$Dir\.venv"
 & "$Dir\.venv\Scripts\python.exe" -m pip install -q --upgrade pip
 & "$Dir\.venv\Scripts\python.exe" -m pip install -q -r "$Dir\requirements.txt"
 
+Write-Host ">> voice (optional)"
+& "$Dir\.venv\Scripts\python.exe" -m pip install -q -r "$Dir\requirements-voice.txt"
+if ($LASTEXITCODE -ne 0) { Write-Host "   voice packages failed - everything else works" }
+
 Write-Host ">> launcher liagent.cmd"
 $launcher = "@echo off`r`nset PYTHONUTF8=1`r`n`"%~dp0.venv\Scripts\python.exe`" `"%~dp0agent.py`" %*`r`nif errorlevel 1 pause`r`n"
 [IO.File]::WriteAllText("$Dir\liagent.cmd", $launcher)

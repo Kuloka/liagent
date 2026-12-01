@@ -7,6 +7,7 @@ and drive GPIO pins. Anything that changes the system asks for permission.
 """
 import configparser
 import getpass
+import io
 import json
 import math
 import os
@@ -19,6 +20,9 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.request
+import wave
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 
@@ -104,6 +108,8 @@ PT_STYLE = Style.from_dict({
     "bottom-toolbar": f"noreverse fg:#6c6c6c",
     "bottom-toolbar.accent": f"noreverse fg:{VIOLET}",
     "bottom-toolbar.warn": f"noreverse fg:{AMBER} bold",
+    "rec": "fg:#ff3b5c bold",
+    "meter": f"fg:{PINK}",
     "box": f"fg:{AMBER}",
     "boxtitle": f"fg:{AMBER} bold",
     "body": "fg:#e4e4e4",
@@ -130,6 +136,10 @@ VERBS = [
 COMMANDS = {
     "/model": "pick a model",
     "/provider": "switch provider + API key",
+    "/talk": "speak to it (or ctrl+space / F2)",
+    "/speak": "read replies aloud on/off",
+    "/learn": "quiz + your command cheatsheet",
+    "/undo": "revert the last file change",
     "/status": "system status",
     "/clear": "new conversation",
     "/yolo": "toggle auto-approve",
@@ -626,6 +636,252 @@ def gpio_tool(action, pin, value=None, pull="down"):
     return f"Unknown action {action}"
 
 
+# ───────────────────────────── voice ─────────────────────────────
+# Speech-to-text: Whisper on Groq (free key). Text-to-speech: Piper, fully offline.
+
+VOICE_DEPS_HINT = ("voice needs extra packages: run install.ps1 / install.sh again, or "
+                   "pip install numpy sounddevice piper-tts" + ("" if IS_WIN else " (and: sudo apt install libportaudio2)"))
+STT_MODEL = "whisper-large-v3-turbo"
+PIPER_VOICES = {  # language -> voice id on huggingface.co/rhasspy/piper-voices
+    "English": "en/en_US/lessac/medium/en_US-lessac-medium",
+    "Russian": "ru/ru_RU/irina/medium/ru_RU-irina-medium",
+}
+_piper_cache = {}
+
+
+def record_wav(max_seconds=60, rate=16000):
+    """Record from the mic until Enter (send) or Esc (cancel). Returns WAV bytes or None."""
+    try:
+        import numpy as np
+        import sounddevice as sd
+    except (ImportError, OSError):
+        console.print(f"[{AMBER}]✗ {VOICE_DEPS_HINT}[/]")
+        return None
+    flush_input()
+    chunks, levels = [], deque([0.0] * 24, maxlen=24)
+
+    def on_audio(indata, frames, t, status):
+        chunks.append(indata.copy())
+        levels.append(float(np.abs(indata).mean()) / 32768)
+
+    kb = KeyBindings()
+
+    @kb.add("enter")
+    @kb.add("c-space")
+    @kb.add("f2")
+    def _send(e):
+        e.app.exit(result=True)
+
+    @kb.add("escape", eager=True)
+    @kb.add("c-c")
+    def _cancel(e):
+        e.app.exit(result=False)
+
+    t0 = time.monotonic()
+    bars = " ▁▂▃▄▅▆▇█"
+
+    def render():
+        t = time.monotonic() - t0
+        dot = "●" if int(t * 2) % 2 == 0 else "○"
+        wave_ = "".join(bars[min(8, int(lv * 120))] for lv in levels)
+        return [("class:rec", f" {dot} REC "), ("", f"{t:4.1f}s  "), ("class:meter", wave_),
+                ("class:hint", "   enter send · esc cancel")]
+
+    app = Application(layout=Layout(Window(FormattedTextControl(render, show_cursor=False), height=1)),
+                      key_bindings=kb, style=PT_STYLE, full_screen=False, erase_when_done=True,
+                      refresh_interval=0.07)
+    try:
+        with sd.InputStream(samplerate=rate, channels=1, dtype="int16", callback=on_audio):
+            ok = app.run()
+    except Exception as e:
+        console.print(f"[red]✗ microphone error: {e}[/]")
+        return None
+    if not ok or not chunks:
+        return None
+    audio = np.concatenate(chunks)[: rate * max_seconds]
+    if len(audio) < rate * 0.4:
+        return None
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(audio.tobytes())
+    return buf.getvalue()
+
+
+def speakable(text):
+    text = re.sub(r"```.*?```", " (code) ", text, flags=re.S)
+    text = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    text = re.sub(r"[`*_#>|~]", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:700]
+
+
+def piper_voice(lang):
+    from piper import PiperVoice
+
+    vid = PIPER_VOICES.get(lang, PIPER_VOICES["English"])
+    if vid in _piper_cache:
+        return _piper_cache[vid]
+    vdir = DATA_DIR / "voices"
+    vdir.mkdir(parents=True, exist_ok=True)
+    model = vdir / (vid.rsplit("/", 1)[1] + ".onnx")
+    if not model.exists():
+        base = f"https://huggingface.co/rhasspy/piper-voices/resolve/main/{vid}"
+        with Thinking(f"Downloading {lang} voice (once, ~60 MB)"):
+            for suffix in (".onnx.json", ".onnx"):
+                tmp = model.with_name(model.name.replace(".onnx", suffix) + ".part")
+                urllib.request.urlretrieve(base + suffix, tmp)
+                tmp.replace(model.with_name(model.name.replace(".onnx", suffix)))
+    _piper_cache[vid] = PiperVoice.load(str(model))
+    return _piper_cache[vid]
+
+
+def speak(text):
+    text = speakable(text)
+    if not text:
+        return
+    try:
+        import numpy as np
+        import sounddevice as sd
+    except (ImportError, OSError):
+        console.print(f"[{AMBER}]✗ {VOICE_DEPS_HINT}[/]")
+        return
+    lang = "Russian" if re.search(r"[А-Яа-яЁё]", text) else "English"
+    try:
+        voice = piper_voice(lang)
+        with Thinking("Synthesizing"):
+            audio = np.concatenate([c.audio_int16_array for c in voice.synthesize(text)])
+    except ImportError:
+        console.print(f"[{AMBER}]✗ {VOICE_DEPS_HINT}[/]")
+        return
+    except Exception as e:
+        console.print(f"[red]✗ speech failed: {e}[/]")
+        return
+    try:
+        with Thinking("Speaking"):
+            sd.play(audio, voice.config.sample_rate)
+            while sd.get_stream().active:
+                time.sleep(0.05)
+    except KeyboardInterrupt:
+        sd.stop()
+
+
+# ───────────────────────────── learning ─────────────────────────────
+# Every command the agent runs successfully is saved with its one-line explanation.
+# /learn shows the cheatsheet and quizzes you on it (mixed with Linux basics).
+
+LEARN_FILE = DATA_DIR / "learned.json"
+CHEATSHEET = DATA_DIR / "cheatsheet.md"
+
+LINUX_BASICS = [
+    ("ls -la", "list all files, including hidden ones, with details"),
+    ("cd ~", "go to your home folder"),
+    ("pwd", "show which folder you are in"),
+    ("cp -r src dst", "copy a folder with everything inside"),
+    ("mv old new", "move or rename a file"),
+    ("mkdir -p a/b/c", "create nested folders in one go"),
+    ("cat file.txt", "print a file to the screen"),
+    ("nano file.txt", "edit a file in a simple terminal editor"),
+    ("sudo apt update", "refresh the list of available packages"),
+    ("sudo apt install -y htop", "install a program (here: htop)"),
+    ("df -h", "show free disk space"),
+    ("free -h", "show RAM usage"),
+    ("htop", "interactive view of running processes"),
+    ("ps aux | grep python", "find running python processes"),
+    ("kill 1234", "stop the process with id 1234"),
+    ("chmod +x script.sh", "make a script executable"),
+    ("ip a", "show network interfaces and IP addresses"),
+    ("ping -c 4 1.1.1.1", "check if the internet works"),
+    ("ssh pi@192.168.1.20", "log in to another computer over the network"),
+    ("systemctl status ssh", "check whether a service is running"),
+    ("journalctl -n 50 --no-pager", "show the last 50 system log lines"),
+    ("vcgencmd measure_temp", "Raspberry Pi CPU temperature"),
+    ("vcgencmd get_throttled", "check the Pi for under-voltage / throttling"),
+    ("pinout", "draw the Raspberry Pi GPIO pin map"),
+    ("lsusb", "list connected USB devices"),
+    ("nmcli device wifi list", "list nearby Wi-Fi networks"),
+    ("uname -a", "show kernel and system info"),
+    ("history", "show commands you typed before"),
+    ("grep -ri wifi /etc", "search for text inside files"),
+    ("find ~ -name '*.py'", "find files by name"),
+    ("tar -xzf file.tar.gz", "unpack a .tar.gz archive"),
+    ("sudo reboot", "restart the computer"),
+]
+
+
+def learned():
+    try:
+        return json.loads(LEARN_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+
+
+def learn_add(cmd, why):
+    cmd = cmd.strip()
+    if not cmd or not why or "\n" in cmd or len(cmd) > 160:
+        return
+    items = learned()
+    for it in items:
+        if it["cmd"] == cmd:
+            it["count"] = it.get("count", 1) + 1
+            break
+    else:
+        items.append({"cmd": cmd, "why": why.strip(), "os": "windows" if IS_WIN else "linux",
+                      "date": datetime.now().strftime("%Y-%m-%d"), "count": 1})
+    items = items[-500:]
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    LEARN_FILE.write_text(json.dumps(items, indent=1, ensure_ascii=False), encoding="utf-8")
+    lines = ["# liagent cheatsheet", "", "Commands the agent ran for you, with what they do.", ""]
+    for osname in ("linux", "windows"):
+        group = [i for i in items if i["os"] == osname]
+        if group:
+            lines += [f"## {'Linux (bash)' if osname == 'linux' else 'Windows (PowerShell)'}", ""]
+            lines += [f"- `{i['cmd']}` — {i['why']}" for i in group] + [""]
+    CHEATSHEET.write_text("\n".join(lines), encoding="utf-8")
+
+
+def quiz(rounds=5):
+    mine = learned()
+    pool = [{"cmd": c, "why": w} for c, w in LINUX_BASICS] + mine
+    picks = random.sample(mine, min(3, len(mine)))
+    rest = [p for p in pool if p not in picks]
+    picks += random.sample(rest, rounds - len(picks))
+    random.shuffle(picks)
+    score = asked = 0
+    for i, q in enumerate(picks, 1):
+        wrong = random.sample(list(dict.fromkeys(p["cmd"] for p in pool if p["cmd"] != q["cmd"])), 3)
+        opts = wrong + [q["cmd"]]
+        random.shuffle(opts)
+        c = choose(opts, title=f"Quiz {i}/{len(picks)} · score {score}", body=f"Which command: {q['why']}?")
+        if c is None:
+            break
+        asked += 1
+        if opts[c] == q["cmd"]:
+            score += 1
+            tool_line("correct", q["cmd"], mark="✓", style="green")
+        else:
+            tool_line("nope", f"{opts[c]}  →  answer: {q['cmd']}", mark="✗", style="red")
+    if asked:
+        verdict = "perfect!" if score == asked else "keep going" if score < asked / 2 else "nice"
+        tool_line("score", f"{score}/{asked} · {verdict}", mark="◆", style=PINK)
+
+
+def show_cheatsheet():
+    items = sorted(learned(), key=lambda i: -i.get("count", 1))[:40]
+    if not items:
+        tool_out("empty for now — every command the agent runs for you lands here")
+        return
+    g = Table.grid(padding=(0, 2))
+    g.add_column(style=PINK, no_wrap=True, max_width=48)
+    g.add_column(style=DIM)
+    for it in items:
+        g.add_row(it["cmd"], it["why"])
+    console.print(g)
+    tool_out(f"file: {CHEATSHEET}")
+
+
 # ───────────────────────────── tool schemas ─────────────────────────────
 
 def fn(name, description, props=None, required=None):
@@ -678,6 +934,8 @@ class Agent:
         self.cfg = load_config()
         self.messages = []
         self.allowed = set()  # "don't ask again" keys for this session
+        self.undo_stack = []  # (path, previous bytes or None if the file was new)
+        self.notes = []       # things to tell the model with the next user message (e.g. an /undo)
         self.cwd = str(Path.home())
         self.client = None
         self.connect()
@@ -752,6 +1010,8 @@ class Agent:
         parts = [("class:bottom-toolbar", f" {self.provider} · "), ("class:bottom-toolbar.accent", self.model)]
         if self.cfg.get("auto_approve"):
             parts.append(("class:bottom-toolbar.warn", "  ⚡ yolo"))
+        if self.cfg.get("speak"):
+            parts.append(("class:bottom-toolbar.accent", "  ♪ speak"))
         parts.append(("class:bottom-toolbar", f"   {short_path(self.cwd)}   / commands"))
         return parts
 
@@ -865,7 +1125,11 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         return None
 
     def turn(self, text):
-        self.messages.append({"role": "user", "content": text})
+        sent = text
+        if self.notes:
+            sent = "[" + " ".join(self.notes) + "]\n" + text
+            self.notes.clear()
+        self.messages.append({"role": "user", "content": sent})
         try:
             for _ in range(MAX_TOOL_STEPS):
                 msg = self.call_llm()
@@ -885,6 +1149,8 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 if content and content.strip():
                     say(content)
                 if not msg.tool_calls:
+                    if self.cfg.get("speak") and content:
+                        speak(content)
                     return
                 for tc in msg.tool_calls:
                     result = self.exec_tool(tc.function.name, tc.function.arguments)
@@ -991,6 +1257,10 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             combined += f"\n[stderr]\n{r.stderr.rstrip()}"
         if r.returncode == 0:
             tool_out(combined or "(empty)")
+            try:
+                learn_add(command, why)
+            except OSError:
+                pass
         else:
             tool_out(f"exit {r.returncode}\n{combined}", style="#ff6b6b")
         return f"exit code {r.returncode}\n{combined or '(no output)'}"
@@ -1010,6 +1280,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                              "write", "Yes, and don't ask again for files this session")
         if not ok:
             return self.denied(fb)
+        self.undo_stack.append((str(p), p.read_bytes() if p.is_file() else None))
         p.parent.mkdir(parents=True, exist_ok=True)
         with open(p, "a" if append else "w", encoding="utf-8") as f:
             f.write(content)
@@ -1078,6 +1349,47 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         tool_line("GPIO", res)
         return res
 
+    # -- voice / undo --
+    def talk(self):
+        wav = record_wav()
+        if not wav:
+            return
+        key = self.key_for("groq")
+        if not key or key == "ollama":
+            console.print(f"[{AMBER}]✗ voice input uses Whisper on Groq (free). Add a key:[/] "
+                          f"[{PINK}]liagent --key groq[/]")
+            return
+        try:
+            stt = OpenAI(base_url=PROVIDERS["groq"]["base_url"], api_key=key, timeout=60)
+            with Thinking("Transcribing"):
+                text = stt.audio.transcriptions.create(file=("speech.wav", wav), model=STT_MODEL).text.strip()
+        except Exception as e:
+            console.print(f"[red]✗ transcription failed: {e}[/]")
+            return
+        if not text:
+            tool_out("heard nothing")
+            return
+        console.print(Text.assemble(("❯ ", f"bold {PINK}"), (text, "white"), ("  (voice)", FAINT)))
+        self.turn(text)
+
+    def undo(self):
+        if not self.undo_stack:
+            tool_out("nothing to undo — only file writes can be undone, not shell commands")
+            return
+        path, prev = self.undo_stack[-1]
+        what = f"restore the previous version of {short_path(path)}" if prev is not None \
+            else f"delete {short_path(path)} (it was created by the agent)"
+        if choose(["Yes, undo", "No"], title="Undo", body=what) != 0:
+            return
+        p = Path(path)
+        if prev is None:
+            p.unlink(missing_ok=True)
+        else:
+            p.write_bytes(prev)
+        self.undo_stack.pop()
+        self.notes.append(f"Note: I reverted your last change to {path} with /undo.")
+        tool_line("undone", short_path(path), mark="↶", style=VIOLET)
+
     # -- slash commands --
     def pick_model(self):
         ids = []
@@ -1128,6 +1440,28 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 tool_line("yolo ON", "actions run without asking", mark="⚡", style=AMBER)
             else:
                 tool_line("yolo off", "asking before actions again")
+        elif cmd == "talk":
+            self.talk()
+        elif cmd == "speak":
+            self.cfg["speak"] = not self.cfg.get("speak")
+            save_config(self.cfg)
+            tool_line("speak", "replies are read aloud (offline voice)" if self.cfg["speak"] else "off", mark="♪",
+                      style=PINK)
+        elif cmd == "learn":
+            n = len(learned())
+            c = choose(["Quiz me (5 questions)", "Show my cheatsheet", "Open the cheatsheet file"],
+                       title=f"Learn · {n} command{'s' if n != 1 else ''} collected")
+            if c == 0:
+                quiz()
+            elif c == 1:
+                show_cheatsheet()
+            elif c == 2:
+                if not CHEATSHEET.exists():
+                    tool_out("no cheatsheet yet — ask the agent to do something first")
+                else:
+                    os.startfile(CHEATSHEET) if IS_WIN else launch(["xdg-open", str(CHEATSHEET)])
+        elif cmd == "undo":
+            self.undo()
         elif cmd == "key":
             self.ask_key()
         elif cmd in ("provider", "providers"):
@@ -1174,10 +1508,18 @@ def main():
     agent = Agent()
     welcome(agent)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    keys = KeyBindings()
+
+    @keys.add("c-space")
+    @keys.add("f2")
+    def _talk(e):  # push-to-talk from an empty prompt
+        if not e.current_buffer.text:
+            e.app.exit(result="/talk")
+
     session = PromptSession(
         history=FileHistory(str(DATA_DIR / "input_history")),
         completer=SlashCompleter(), complete_while_typing=True,
-        style=PT_STYLE, bottom_toolbar=agent.toolbar,
+        style=PT_STYLE, bottom_toolbar=agent.toolbar, key_bindings=keys,
     )
     while True:
         try:
