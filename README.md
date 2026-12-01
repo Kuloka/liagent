@@ -13,7 +13,12 @@ saves every command it runs into a cheatsheet and quizzes you on it.
 OpenAI, DeepSeek, a custom URL, or Ollama offline.
 
 ## Install
-- **Raspberry Pi:** see **[PI.md](PI.md)**
+- **Raspberry Pi:**
+  ```bash
+  wget https://github.com/Kuloka/liagent/releases/latest/download/liagent_all.deb
+  sudo apt install ./liagent_all.deb && liagent --key && liagent
+  ```
+  Details, Kali notes and troubleshooting: **[PI.md](PI.md)**
 - **Windows:** `powershell -ExecutionPolicy Bypass -File install.ps1`, then in a new terminal `liagent --key`, `liagent`
 
 ## Commands
