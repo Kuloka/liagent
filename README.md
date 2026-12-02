@@ -37,9 +37,12 @@ Type `/` for the menu. Ctrl+C stops a reply, Ctrl+D quits.
 ## Remote: phone and Discord
 Pure standard library, no extra packages. Same agent, same permission questions, now with buttons.
 
-- **Web UI:** `liagent --web` (or `/web`) prints a link like `http://192.168.1.20:8765/?t=…`. Open it on a
-  phone on the same Wi-Fi: a plain monospace chat with a one-line status bar (cpu, temp, ram, net). Answer
-  permission questions with `y` / `a` / `n`, and press Esc to stop a reply.
+- **Web UI:** `liagent --web` (or `/web`) prints a link like `http://192.168.1.20:8765/?t=…` and a QR code.
+  Scan it with a phone on the same Wi-Fi to get a plain monospace chat with a one-line status bar (cpu, temp,
+  ram, net). Type `/` for the command menu, use ↑ for history, answer permission questions with `y` / `a` / `n`,
+  and press Esc to stop a reply.
+- **Remote commands** (web and Discord): `/status` `/models` `/model <name>` `/memory` `/learn` `/undo`
+  `/yolo` `/clear`.
   The `?t=` part is a secret, so don't share the link.
 - **Discord bot:** `liagent --discord` (or `/discord`). The first run asks for a bot token
   (discord.com/developers → New Application → Bot → Reset Token) and prints an invite link. Add the bot to your

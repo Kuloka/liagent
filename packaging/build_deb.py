@@ -6,7 +6,7 @@
 The package is architecture-independent: it installs agent.py into /usr/lib/liagent and a `liagent` command,
 and lets apt pull python3-rich and python3-prompt-toolkit. No API key is ever included.
 """
-import gzip
+import lzma
 import hashlib
 import io
 import re
@@ -82,7 +82,7 @@ def git_show(path):
     return subprocess.run(["git", "show", f"HEAD:{path}"], cwd=ROOT, capture_output=True, check=True).stdout
 
 
-def tar_gz(entries):
+def tar_xz(entries):
     """entries: list of (path, bytes|None for dir, mode). Owned by root, like a real package."""
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tar:
@@ -98,7 +98,7 @@ def tar_gz(entries):
             else:
                 info.size = len(data)
                 tar.addfile(info, io.BytesIO(data))
-    return gzip.compress(raw.getvalue(), mtime=NOW)
+    return lzma.compress(raw.getvalue(), preset=9 | lzma.PRESET_EXTREME)  # xz: ~30% smaller than gzip
 
 
 def ar_member(name, data):
@@ -133,7 +133,7 @@ def main():
                        ("postrm", POSTRM.encode(), 0o755)]
 
     deb = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n") + \
-        ar_member("control.tar.gz", tar_gz(control_entries)) + ar_member("data.tar.gz", tar_gz(data_entries))
+        ar_member("control.tar.xz", tar_xz(control_entries)) + ar_member("data.tar.xz", tar_xz(data_entries))
     out = out_dir / "liagent_all.deb"
     out.write_bytes(deb)
     print(f"{out}  v{version}  {len(deb) // 1024} KB  ({len(files)} files)")

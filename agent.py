@@ -2621,7 +2621,9 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         path, prev = self.undo_stack[-1]
         what = f"restore the previous version of {short_path(path)}" if prev is not None \
             else f"delete {short_path(path)} (it was created by the agent)"
-        if choose(["Yes, undo", "No"], title="Undo", body=what) != 0:
+        ok = REMOTE.hub.ask("Undo", what, ["Yes", "No"]) if remote() else \
+            choose(["Yes, undo", "No"], title="Undo", body=what)
+        if ok != 0:
             return
         p = Path(path)
         if prev is None:
@@ -2882,9 +2884,32 @@ class Hub:
             a.cfg["models"][a.provider] = arg.strip()
             save_config(a.cfg)
             tool_line("model", a.model)
+        elif cmd in ("model", "models"):
+            with Thinking("Fetching models"):
+                ids = sorted(re.sub(r"^models/", "", m) for m in a.client.models())
+            say(f"Current: `{a.model}`. Switch with `/model <name>`.\n```\n" + "\n".join(ids[:80]) +
+                (f"\n… +{len(ids) - 80} more" if len(ids) > 80 else "") + "\n```")
+        elif cmd == "undo":
+            a.undo()
+        elif cmd == "memory":
+            facts = memory_load()
+            say("\n".join(f"- {f['text']}" for f in facts) if facts else
+                "Nothing remembered yet. Tell it things like \"my LED is on GPIO17\".")
+        elif cmd == "learn":
+            items = sorted(learned(), key=lambda i: -i.get("count", 1))[:30]
+            say("```\n" + "\n".join(f"{i['cmd'][:60]:<60}  # {i['why']}" for i in items) + "\n```" if items else
+                "Empty for now: every command the agent runs for you lands here.")
+        elif cmd == "yolo":
+            on = not a.cfg.get("auto_approve")
+            if on and self.ask("Turn on yolo?", "Every command will run without asking, until /yolo again.",
+                               ["Yes", "No"]) != 0:
+                return
+            a.cfg["auto_approve"] = on
+            save_config(a.cfg)
+            tool_line("yolo", "on: actions run without asking" if on else "off: asking again", mark="⚡" if on else "◇")
         else:
-            say("Remote commands: `/status` · `/clear` · `/model <name>` · `stop` stops a reply.\n"
-                "Everything else (`/provider`, `/key`, `/yolo`, `/wifi` …) only on the deck itself.")
+            say("Commands here: " + " · ".join(f"`{c}`" for c in REMOTE_COMMANDS) + " · `stop` stops a reply.\n"
+                "`/provider`, `/key`, `/wifi` and the rest only on the deck itself.")
 
     def state(self):
         a, s = self.agent, self.sampler
@@ -2897,11 +2922,155 @@ class Hub:
                 "model": a.model, "tokens": a.tokens, "yolo": bool(a.cfg.get("auto_approve")), "busy": self.busy,
                 "theme": THEMES[THEME], "cpu": round(s.cpu(), 1), "temp": s.temp(), "mem": [used, total],
                 "disk": [du.used / 2**30, du.total / 2**30], "net": [rx, tx], "wifi": [ssid, sig],
-                "bat": list(bat) if bat else None, "cwd": short_path(a.cwd)}
+                "bat": list(bat) if bat else None, "cwd": short_path(a.cwd), "cmds": REMOTE_COMMANDS}
+
+
+REMOTE_COMMANDS = {
+    "/status": "system status",
+    "/models": "list models",
+    "/model": "switch model: /model <name>",
+    "/memory": "what it remembers",
+    "/learn": "your command cheatsheet",
+    "/undo": "revert the last file change",
+    "/yolo": "toggle auto-approve",
+    "/clear": "new conversation",
+    "/help": "help",
+}
 
 
 def escape(s):
     return s.replace("[", r"\[")
+
+
+QR_SPEC = [(19, 1, 7), (34, 1, 10), (55, 1, 15), (80, 1, 20), (108, 1, 26),  # level L, versions 1-9:
+           (68, 2, 18), (78, 2, 20), (97, 2, 24), (116, 2, 30)]              # (data per block, blocks, ec)
+QR_ALIGN = [[], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34], [6, 22, 38], [6, 24, 42], [6, 26, 46]]
+QR_MASKS = [lambda r, c: (r + c) % 2 == 0, lambda r, c: r % 2 == 0, lambda r, c: c % 3 == 0,
+            lambda r, c: (r + c) % 3 == 0, lambda r, c: (r // 2 + c // 3) % 2 == 0,
+            lambda r, c: r * c % 2 + r * c % 3 == 0, lambda r, c: (r * c % 2 + r * c % 3) % 2 == 0,
+            lambda r, c: ((r + c) % 2 + r * c % 3) % 2 == 0]
+
+
+def qr_matrix(text):
+    """A QR code (byte mode, error correction L, up to ~220 bytes) as rows of booleans, True = dark."""
+    data = text.encode()
+    ver = next((v for v, (dc, nb, _) in enumerate(QR_SPEC, 1) if len(data) + 2 <= dc * nb), None)
+    if ver is None:
+        raise ValueError("too long for a QR code")
+    dc, nb, ec = QR_SPEC[ver - 1]
+    bits = [0, 1, 0, 0] + [len(data) >> i & 1 for i in range(7, -1, -1)]
+    for b in data:
+        bits += [b >> i & 1 for i in range(7, -1, -1)]
+    bits += [0] * min(4, dc * nb * 8 - len(bits))
+    bits += [0] * (-len(bits) % 8)
+    words = [int("".join(map(str, bits[i:i + 8])), 2) for i in range(0, len(bits), 8)]
+    words += [(0xEC, 0x11)[i % 2] for i in range(dc * nb - len(words))]
+    # Reed-Solomon over GF(256)
+    exp, log, x = [0] * 512, [0] * 256, 1
+    for i in range(255):
+        exp[i], log[x] = x, i
+        x = x << 1 ^ (0x11D if x & 0x80 else 0)
+    exp[255:] = exp[:257]
+    gen = [1]
+    for i in range(ec):
+        gen = [a ^ (exp[log[b] + i] if b else 0) for a, b in zip(gen + [0], [0] + gen)]
+
+    def rs(msg):
+        rem = [0] * ec
+        for m in msg:
+            f, rem = m ^ rem[0], rem[1:] + [0]
+            if f:
+                rem = [r ^ (exp[log[g] + log[f]] if g else 0) for r, g in zip(rem, gen[1:])]
+        return rem
+
+    blocks = [words[i * dc:(i + 1) * dc] for i in range(nb)]
+    ecs = [rs(b) for b in blocks]
+    final = [b[i] for i in range(dc) for b in blocks] + [e[i] for i in range(ec) for e in ecs]
+    n = 17 + 4 * ver
+    M = [[None] * n for _ in range(n)]
+    for r0, c0 in ((0, 0), (0, n - 7), (n - 7, 0)):  # finders + separators
+        for dr in range(-1, 8):
+            for dc_ in range(-1, 8):
+                if 0 <= r0 + dr < n and 0 <= c0 + dc_ < n:
+                    M[r0 + dr][c0 + dc_] = 0 <= dr <= 6 and 0 <= dc_ <= 6 and (
+                        dr in (0, 6) or dc_ in (0, 6) or (2 <= dr <= 4 and 2 <= dc_ <= 4))
+    for i in range(8, n - 8):
+        M[6][i] = M[i][6] = i % 2 == 0
+    al = QR_ALIGN[ver - 1]
+    for r in al:
+        for c in al:
+            if (r, c) not in ((6, 6), (6, al[-1]), (al[-1], 6)):
+                for dr in range(-2, 3):
+                    for dc_ in range(-2, 3):
+                        M[r + dr][c + dc_] = max(abs(dr), abs(dc_)) != 1
+    M[n - 8][8] = True
+    for i in [*range(9), *range(n - 8, n)]:  # reserve the format areas
+        for r, c in ((8, i), (i, 8)):
+            M[r][c] = False if M[r][c] is None else M[r][c]
+    if ver >= 7:
+        rem = ver
+        for _ in range(12):
+            rem = rem << 1 ^ (rem >> 11) * 0x1F25
+        vb = ver << 12 | rem
+        for i in range(18):
+            M[i // 3][n - 11 + i % 3] = M[n - 11 + i % 3][i // 3] = bool(vb >> i & 1)
+    free = [(r, c) for r in range(n) for c in range(n) if M[r][c] is None]
+    order, c, up = [], n - 1, True
+    while c > 0:
+        c -= c == 6
+        for r in (range(n - 1, -1, -1) if up else range(n)):
+            order += [(r, cc) for cc in (c, c - 1) if M[r][cc] is None]
+        up, c = not up, c - 2
+    for i, (r, cc) in enumerate(order):
+        M[r][cc] = i < len(final) * 8 and bool(final[i >> 3] >> (7 - (i & 7)) & 1)
+
+    def with_mask(k):
+        G = [row[:] for row in M]
+        for r, cc in free:
+            G[r][cc] ^= QR_MASKS[k](r, cc)
+        d = 1 << 3 | k
+        rem = d
+        for _ in range(10):
+            rem = rem << 1 ^ (rem >> 9) * 0x537
+        fb = (d << 10 | rem) ^ 0x5412
+        bit = [bool(fb >> i & 1) for i in range(15)]
+        for i in range(6):
+            G[i][8] = bit[i]
+        G[7][8], G[8][8], G[8][7] = bit[6], bit[7], bit[8]
+        for i in range(9, 15):
+            G[8][14 - i] = bit[i]
+        for i in range(8):
+            G[8][n - 1 - i] = bit[i]
+        for i in range(8, 15):
+            G[n - 15 + i][8] = bit[i]
+        G[n - 8][8] = True
+        return G
+
+    def penalty(G):
+        p = 0
+        for line in G + [list(col) for col in zip(*G)]:
+            run = 1
+            for a, b in zip(line, line[1:] + [None]):
+                if a == b:
+                    run += 1
+                else:
+                    p += run - 2 if run >= 5 else 0
+                    run = 1
+        p += 3 * sum(G[r][c] == G[r][c + 1] == G[r + 1][c] == G[r + 1][c + 1]
+                     for r in range(n - 1) for c in range(n - 1))
+        dark = sum(map(sum, G)) * 100 / (n * n)
+        return p + 10 * int(abs(dark - 50) // 5)
+
+    return min((with_mask(k) for k in range(8)), key=penalty)
+
+
+def qr_text(text):
+    """The QR code drawn with half blocks: two module rows per terminal line, light modules as █."""
+    m = qr_matrix(text)
+    w, q = len(m) + 4, [[False] * (len(m) + 4)] * 2
+    g = q + [[False] * 2 + row + [False] * 2 for row in m] + q + [[False] * w]
+    return "\n".join("".join(" ▀▄█"[(not a) + 2 * (not b)] for a, b in zip(g[r], g[r + 1]))
+                     for r in range(0, len(g) - 1, 2))
 
 
 def lan_ips():
@@ -3200,7 +3369,7 @@ class Discord:
         elif k == "ask":
             self.flush(ch)
             row = [{"type": 2, "style": s, "label": lab, "custom_id": f"lia:{ev['ask']}:{i}"}
-                   for i, (lab, s) in enumerate(zip(ev["options"], (3, 1, 4)))]
+                   for i, (lab, s) in enumerate(zip(ev["options"], (3, 1, 4) if len(ev["options"]) == 3 else (3, 4)))]
             text = f"🔐 **{tick(ev['title'])}**\n```\n{tick(ev['body'][:1500])}\n```"
             msg = self.api("POST", f"/channels/{ch}/messages", {
                 "content": text, "components": [{"type": 1, "components": row}], "allowed_mentions": {"parse": []}})
@@ -3388,7 +3557,10 @@ def serve(agent, web_port=None, discord=False):
     console.print(Panel(g, title=Text("remote", style=f"bold {ACCENT}"), border_style=BORDER, box=box.ROUNDED,
                         subtitle=Text("ctrl+c to stop", style=FAINT), expand=False))
     if srv:
-        console.print(Text("  the link holds a secret: open it on your phone (same Wi-Fi), don't share it",
+        if console.is_terminal and not agent.cfg.get("no_qr"):
+            for line in qr_text(urls[0]).split("\n"):
+                console.print(Text("  ") + Text(line, style="#f0f0f0 on #000000"), no_wrap=True, crop=False)
+        console.print(Text("  scan with the phone camera (same Wi-Fi). The link holds a secret: don't share it",
                            style=FAINT))
     console.print()
     try:
@@ -3475,16 +3647,19 @@ textarea{flex:1;resize:none;max-height:160px;background:none;border:0;outline:no
 #st{display:flex;justify-content:space-between;gap:12px;color:var(--d);font-size:12px;padding:6px 2px 0;white-space:nowrap;
 overflow:hidden}#st span{overflow:hidden;text-overflow:ellipsis}
 kbd{font:inherit}
+#menu{display:none;border:1px solid var(--l);border-radius:4px;margin-bottom:6px;padding:4px 0}
+#menu div{display:flex;gap:2ch;padding:1px 12px;cursor:pointer}#menu div.on{background:#1a1a1a}
+#menu b{color:var(--t);font-weight:500;min-width:9ch}#menu span{color:var(--d)}
 </style></head><body>
 <header class=w><span><b>liagent</b> <span id=ver></span></span><span id=host></span></header>
 <main id=m><div class=w id=log><div class=hi id=hi>ask your deck anything</div></div></main>
 <footer class=w><div id=busy><i>●</i> <span id=bl></span> <span id=bt></span> · esc to stop</div>
-<form id=f><span>&gt;</span><textarea id=q rows=1 autocomplete=off autofocus></textarea></form>
+<div id=menu></div><form id=f><span>&gt;</span><textarea id=q rows=1 autocomplete=off autofocus></textarea></form>
 <div id=st><span id=s1></span><span id=s2></span></div></footer>
 <script>
 const $=s=>document.querySelector(s),log=$('#log'),main=$('#m'),E=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-Liagent':'1'},body:JSON.stringify(b||{})});
-let last=0,t0=0,busy=false,ask=null;
+let last=0,t0=0,busy=false,ask=null,keys='',cmds={},sel=0,hits=[],hist=JSON.parse(localStorage.lh||'[]'),hp=-1;
 function md(s){return String(s).split(/```[^\n]*\n?/).map((p,i)=>{if(i%2)return'<pre><code>'+E(p.replace(/\n$/,''))+'</code></pre>';
 const h=E(p).replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>');
 return h.split(/\n{2,}/).map(b=>{const L=b.split('\n').filter(l=>l.trim());if(L.length&&L.every(l=>/^\s*[-*•] /.test(l)))
@@ -3501,8 +3676,9 @@ else if(k=='out'){const l=e.text.split('\n');add(l.length>4?'<details><summary>'
 :'<pre>'+E(e.text)+'</pre>','out'+(e.bad?' bad':''))}
 else if(k=='diff')add('<pre>'+e.lines.map(l=>'<span class='+(l[0]=='+'?'p':l[0]=='-'?'m':'')+'>'+E(l)+'</span>').join('\n')+'</pre>','diff');
 else if(k=='error')add(E(e.text),'err');
-else if(k=='ask'){ask=e.ask;const d=add('<div class=t>'+E(e.title)+'</div>'+(e.body?'<pre>'+E(e.body)+'</pre>':'')+'<div class=btns>'+
-e.options.map((o,i)=>'<button data-i='+i+'><kbd>'+'yan'[i]+'</kbd> '+E(o.toLowerCase())+'</button>').join('')+'</div>','ask');d.id='a'+e.ask;
+else if(k=='ask'){ask=e.ask;keys=e.options.map(o=>o[0].toLowerCase()).join('');
+const d=add('<div class=t>'+E(e.title)+'</div>'+(e.body?'<pre>'+E(e.body)+'</pre>':'')+'<div class=btns>'+
+e.options.map((o,i)=>'<button data-i='+i+'><kbd>'+keys[i]+'</kbd> '+E(o.toLowerCase())+'</button>').join('')+'</div>','ask');d.id='a'+e.ask;
 d.querySelectorAll('button').forEach(b=>b.onclick=()=>answer(+b.dataset.i))}
 else if(k=='answered'){if(ask==e.ask)ask=null;const d=$('#a'+e.ask);if(d){d.classList.add('done');d.querySelector('.btns').outerHTML='<div class=res>→ '+E(e.label.toLowerCase())+'</div>'}}
 else if(k=='busy'){busy=true;$('#busy').classList.add('on');$('#bl').textContent=e.label;t0=t0||Date.now()}
@@ -3514,16 +3690,29 @@ s.onerror=()=>{$('#s2').textContent='reconnecting…';s.close();setTimeout(conne
 const kb=b=>b>1e6?(b/1e6).toFixed(1)+'M':b>1e3?Math.round(b/1e3)+'K':Math.round(b)+'B';
 async function state(){try{const s=await(await fetch('/api/state')).json();
 document.documentElement.style.setProperty('--a',s.theme.accent);$('#ver').textContent='v'+s.version;$('#host').textContent=s.host;
-$('#s1').textContent=s.provider+' · '+s.model+(s.yolo?' · yolo':'');
+$('#s1').textContent=s.provider+' · '+s.model+(s.yolo?' · yolo':'');cmds=s.cmds||{};
 $('#s2').textContent=['cpu '+Math.round(s.cpu)+'%',s.temp!=null?Math.round(s.temp)+'°C':'','ram '+s.mem[0].toFixed(1)+'/'+s.mem[1].toFixed(1)+'G',
 s.bat?'bat '+Math.round(s.bat[0])+'%':'','↓'+kb(s.net[0])+' ↑'+kb(s.net[1])].filter(Boolean).join('  ')}catch(e){$('#s2').textContent='offline'}}
 const q=$('#q');async function send(t){t=t.trim();if(!t)return;const r=await post('/api/send',{text:t});
-if(r.status==409)$('#s2').textContent='busy: wait, or esc to stop';else if(r.ok){q.value='';q.style.height=''}}
+if(r.status==409)$('#s2').textContent='busy: wait, or esc to stop';else if(r.ok){
+if(hist[0]!=t){hist.unshift(t);hist=hist.slice(0,50);localStorage.lh=JSON.stringify(hist)}hp=-1;q.value='';grow();menu()}}
+function grow(){q.style.height='';q.style.height=q.scrollHeight+'px'}
+function menu(){const v=q.value,m=$('#menu');hits=/^\/\S*$/.test(v)?Object.entries(cmds).filter(([c])=>c.startsWith(v)):[];
+if(!hits.length){m.style.display='none';return}sel=Math.min(sel,hits.length-1);m.style.display='block';
+m.innerHTML=hits.map(([c,d],i)=>'<div class="'+(i==sel?'on':'')+'" data-i='+i+'><b>'+E(c)+'</b><span>'+E(d)+'</span></div>').join('');
+m.querySelectorAll('div').forEach(x=>x.onmousedown=e=>{e.preventDefault();pick(+x.dataset.i,true)})}
+function pick(i,go){const c=hits[i][0],arg=/<|:/.test(hits[i][1]);q.value=c+(arg?' ':'');sel=0;menu();q.focus();if(go&&!arg)send(c)}
 $('#f').onsubmit=e=>{e.preventDefault();send(q.value)};
-q.onkeydown=e=>{if(e.key=='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send(q.value)}};
-q.oninput=()=>{q.style.height='';q.style.height=q.scrollHeight+'px'};
+q.onkeydown=e=>{const open=hits.length&&$('#menu').style.display!='none';
+if(open&&(e.key=='ArrowDown'||e.key=='ArrowUp')){e.preventDefault();sel=(sel+(e.key=='ArrowDown'?1:hits.length-1))%hits.length;menu();return}
+if(open&&(e.key=='Tab'||e.key=='Enter')){e.preventDefault();pick(sel,e.key=='Enter');return}
+if(open&&e.key=='Escape'){e.stopPropagation();hits=[];$('#menu').style.display='none';return}
+if(!open&&e.key=='ArrowUp'&&q.selectionStart==0&&hp<hist.length-1){e.preventDefault();q.value=hist[++hp];grow();return}
+if(!open&&e.key=='ArrowDown'&&hp>=0&&q.selectionStart==q.value.length){e.preventDefault();q.value=--hp<0?'':hist[hp];grow();return}
+if(e.key=='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send(q.value)}};
+q.oninput=()=>{grow();sel=0;menu()};
 document.onkeydown=e=>{if(e.key=='Escape'&&busy){post('/api/stop');return}
-if(ask&&(document.activeElement!=q||!q.value)&&'yan'.includes(e.key)&&e.key){e.preventDefault();answer('yan'.indexOf(e.key))}};
+if(ask&&e.key&&e.key.length==1&&keys.includes(e.key)&&(document.activeElement!=q||!q.value)){e.preventDefault();answer(keys.indexOf(e.key))}};
 connect();state();setInterval(state,3000);
 </script></body></html>"""
 
