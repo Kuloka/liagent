@@ -8,7 +8,9 @@ and drive GPIO pins. Anything that changes the system asks for permission.
 import array
 import base64
 import configparser
+import filecmp
 import getpass
+import hashlib
 import hmac
 import http.server
 import io
@@ -38,7 +40,7 @@ from datetime import datetime
 from pathlib import Path
 
 from prompt_toolkit import PromptSession
-from prompt_toolkit.application import Application
+from prompt_toolkit.application import Application, run_in_terminal
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 from prompt_toolkit.key_binding import KeyBindings
@@ -182,6 +184,9 @@ COMMANDS = {
     "/fx": "animations on/off",
     "/icons": "language icons: emoji / nerd font / badge",
     "/status": "system status",
+    "/reflexes": "if-then rules the deck runs by itself",
+    "/mesh": "talk to your other decks",
+    "/wiring": "photo check before GPIO writes on/off",
     "/web": "web UI for your phone (same Wi-Fi)",
     "/discord": "control the deck from Discord",
     "/clear": "new conversation",
@@ -1460,6 +1465,430 @@ def show_cheatsheet():
     tool_out(f"file: {CHEATSHEET}")
 
 
+# ───────────────────────────── shell undo ─────────────────────────────
+# Before a command that changes things, copy the files it names and note installed packages and services.
+# /undo then puts them back: files from the copies, packages and services with apt / systemctl.
+
+SNAP_DIR = DATA_DIR / "snapshots"
+SNAP_MAX = 50 * 2**20  # bytes copied per command at most
+RISKY_RE = re.compile(r"\b(apt|apt-get|aptitude|dpkg|pip3?|systemctl|rm|rmdir|mv|cp|chmod|chown|sed|tee|truncate|ln|"
+                      r"raspi-config|nmcli|crontab|useradd|usermod|mkdir|touch|unzip|tar|git|Remove-Item|Move-Item|"
+                      r"Set-Content|Out-File|New-Item|Copy-Item)\b|>")
+PKG_RE = re.compile(r"\b(apt|apt-get|aptitude|dpkg)\b")
+UNIT_RE = re.compile(r"\bsystemctl\s+(?:--\S+\s+)*(?:enable|disable|start|stop|restart|mask|unmask)\s+"
+                     r"(?:--now\s+)?([\w@.\-]+)")
+
+
+def _cmd_paths(command, cwd):
+    """Files and folders a command names (arguments and > targets), as absolute paths."""
+    try:
+        toks = shlex.split(re.sub(r">+", " > ", command), posix=not IS_WIN)
+    except ValueError:
+        toks = command.split()
+    out, home, prev = [], os.path.expanduser("~"), ""
+    for t in toks:
+        t, after_redirect, prev = t.strip("'\""), prev == ">", t
+        if not t or t.startswith("-") or re.match(r"^[a-zA-Z][\w+.-]*://", t) or t in (">", "|", "&&", "||", ";"):
+            continue
+        if not (after_redirect or re.search(r"[/\\~]|^\.", t) or re.match(r"^[\w-]+\.[A-Za-z0-9]{1,8}$", t)
+                or os.path.exists(os.path.join(cwd, t))):
+            continue  # a plain word (apt, install, nano) is not a path; file.ext, ./x, /x and > targets are
+        p = os.path.normpath(os.path.join(cwd, os.path.expanduser(t)))
+        if p in ("/", home) or p.startswith(("/proc", "/sys", "/dev", "/run")) or p in out:
+            continue
+        out.append(p)
+    return out[:20]
+
+
+def _tree_size(p, cap):
+    total = 0
+    if not os.path.isdir(p) or os.path.islink(p):
+        return os.lstat(p).st_size
+    for root, _, files in os.walk(p):
+        for f in files:
+            try:
+                total += os.lstat(os.path.join(root, f)).st_size
+            except OSError:
+                pass
+            if total > cap:
+                return None
+    return total
+
+
+def _pkgs():
+    out = run_quiet(["dpkg-query", "-W", "-f=${Package} ${Status}\n"]) or ""
+    return {ln.split()[0] for ln in out.splitlines() if ln.endswith(" installed")}
+
+
+def _unit_state(unit):
+    def q(*a):
+        r = subprocess.run(["systemctl", *a, unit], capture_output=True, text=True, errors="replace")
+        return r.stdout.strip()
+    return q("is-enabled"), q("is-active")
+
+
+def _writable(path):
+    parent = os.path.dirname(path) or "."
+    return os.access(parent, os.W_OK) and (not os.path.lexists(path) or os.access(path, os.W_OK))
+
+
+class Snapshot:
+    def __init__(self, command, cwd):
+        self.command, self.files, self.skipped = command, {}, []
+        self.dir = SNAP_DIR / f"{datetime.now():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+        budget = SNAP_MAX
+        for p in _cmd_paths(command, cwd):
+            if not os.path.lexists(p):
+                self.files[p] = None
+                continue
+            try:
+                size = _tree_size(p, budget)
+                if size is None:
+                    raise OSError("too big")
+                dst = self.dir / str(len(self.files))
+                self.dir.mkdir(parents=True, exist_ok=True)
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.copytree(p, dst, symlinks=True)
+                else:
+                    shutil.copy2(p, dst, follow_symlinks=False)
+                self.files[p] = str(dst)
+                budget -= size
+            except OSError as e:
+                self.skipped.append(f"{short_path(p)} ({'too big' if str(e) == 'too big' else 'unreadable'})")
+        linux = not IS_WIN
+        self.pkgs = _pkgs() if linux and PKG_RE.search(command) and shutil.which("dpkg-query") else None
+        self.units = {u: _unit_state(u) for u in UNIT_RE.findall(command)} if linux else {}
+        old = sorted(SNAP_DIR.glob("*")) if SNAP_DIR.exists() else []
+        for d in old[:-20]:  # keep the last 20
+            shutil.rmtree(d, ignore_errors=True)
+
+    def finish(self):
+        """After the command: what /undo would do. None if nothing changed."""
+        steps, script = [], []
+        for p, b in self.files.items():
+            if b is None:
+                if os.path.lexists(p):
+                    steps.append(("delete", p))
+            elif not os.path.lexists(p) or os.path.isdir(b) or not os.path.isfile(p) or \
+                    not filecmp.cmp(p, b, shallow=False):
+                steps.append(("restore", p))
+        for kind, p in steps:
+            if not _writable(p) and not IS_WIN:  # root-owned: the undo runs these with sudo
+                q = shlex.quote(p)
+                script.append(f"sudo rm -rf -- {q}" if kind == "delete" else
+                              f"sudo rm -rf -- {q} && sudo cp -a {shlex.quote(self.files[p])} {q}")
+        notes = [f"{'delete' if k == 'delete' else 'restore'} {short_path(p)}" for k, p in steps]
+        if self.pkgs is not None:
+            now = _pkgs()
+            added, removed = sorted(now - self.pkgs), sorted(self.pkgs - now)
+            if added:
+                script.append("sudo apt-get remove -y " + " ".join(added))
+                notes.append("remove packages: " + " ".join(added))
+            if removed:
+                script.append("sudo apt-get install -y " + " ".join(removed))
+                notes.append("reinstall packages: " + " ".join(removed))
+        for u, (en, act) in self.units.items():
+            en2, act2 = _unit_state(u)
+            if en2 != en and en in ("enabled", "disabled"):
+                script.append(f"sudo systemctl {en[:-1]} {u}")
+                notes.append(f"{en[:-1]} {u} again")
+            if act2 != act and act in ("active", "inactive"):
+                script.append(f"sudo systemctl {'start' if act == 'active' else 'stop'} {u}")
+                notes.append(f"{'start' if act == 'active' else 'stop'} {u} again")
+        if not notes:
+            shutil.rmtree(self.dir, ignore_errors=True)
+            return None
+        return {"kind": "shell", "cmd": self.command, "steps": steps, "files": self.files, "script": script,
+                "notes": notes, "skipped": self.skipped}
+
+
+def undo_files(entry):
+    """The part of a shell undo Python can do itself (files we may write). Returns what it did."""
+    done = []
+    for kind, p in entry["steps"]:
+        if not _writable(p) and not IS_WIN:
+            continue  # done by the sudo script
+        if os.path.isdir(p) and not os.path.islink(p):
+            shutil.rmtree(p)
+        elif os.path.lexists(p):
+            os.remove(p)
+        if kind == "restore":
+            b = entry["files"][p]
+            shutil.copytree(b, p, symlinks=True) if os.path.isdir(b) else shutil.copy2(b, p, follow_symlinks=False)
+        done.append(p)
+    return done
+
+
+# ───────────────────────────── reflexes ─────────────────────────────
+# Rules in plain words ("if the CPU is over 75 °C, tell me on Discord"), stored as data and checked by a small
+# local loop. No model call at run time unless an action is "ask".
+
+REFLEX_FILE = DATA_DIR / "reflexes.json"
+WHEN = {"temp_above": "CPU temperature above value °C", "temp_below": "CPU temperature below value °C",
+        "cpu_above": "CPU load above value %", "battery_below": "battery below value %",
+        "disk_above": "disk use above value %", "gpio_low": "GPIO pin reads 0 (a button wired to GND is pressed)",
+        "gpio_high": "GPIO pin reads 1", "wifi_lost": "Wi-Fi disconnects", "wifi_back": "Wi-Fi connects",
+        "daily": "every day at value (HH:MM)", "every": "every value minutes", "start": "when liagent starts"}
+THEN = {"notify": "message to the user (terminal, web UI, Discord DM): text",
+        "speak": "say text aloud", "shell": "run command (approved once, when the reflex is added)",
+        "gpio": "set pin to value (0/1)", "ask": "give text to the agent as a request (uses the model)"}
+REFLEX_OUT = {"notify": None, "ask": None}  # set by the terminal chat or by serve()
+
+
+def reflexes_load():
+    try:
+        rules = json.loads(REFLEX_FILE.read_text(encoding="utf-8"))
+        return rules if isinstance(rules, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def reflexes_save(rules):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    REFLEX_FILE.write_text(json.dumps(rules, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def reflex_text(r):
+    w = r.get("when", {})
+    cond = {"temp_above": "temp > {v}°C", "temp_below": "temp < {v}°C", "cpu_above": "cpu > {v}%",
+            "battery_below": "battery < {v}%", "disk_above": "disk > {v}%", "gpio_low": "GPIO{p} = 0",
+            "gpio_high": "GPIO{p} = 1", "wifi_lost": "wifi lost", "wifi_back": "wifi back",
+            "daily": "daily {v}", "every": "every {v} min", "start": "on start"}.get(w.get("type"), "?")
+    acts = []
+    for a in r.get("then", []):
+        t = a.get("type")
+        acts.append(f"{t} {a.get('command') or a.get('text') or ''}".strip() if t != "gpio" else
+                    f"gpio GPIO{a.get('pin')}={a.get('value')}")
+    return f"when {cond.format(v=w.get('value'), p=w.get('pin'))} → " + " · ".join(acts)
+
+
+def reflex_notify(text):
+    if REFLEX_OUT["notify"]:
+        REFLEX_OUT["notify"](text)
+    else:
+        console.print(Text.assemble(("⚡ ", f"bold {WARN}"), text))
+
+
+class ReflexEngine:
+    """Background loop: edge-triggered (fires when a condition becomes true), with a per-rule cooldown."""
+
+    def __init__(self):
+        self.prev, self.last, self.pins, self.tick = {}, {}, {}, 0
+        self.sampler, self.t0, self.mtime, self.rules = Sampler(), time.time(), None, []
+        threading.Thread(target=self.loop, daemon=True).start()
+
+    def reading(self, rule, cache):
+        w = rule.get("when", {})
+        t, v = w.get("type"), w.get("value")
+        try:
+            if t in ("temp_above", "temp_below"):
+                temp = cache.setdefault("temp", self.sampler.temp())
+                return temp is not None and (temp > float(v) if t == "temp_above" else temp < float(v))
+            if t == "cpu_above":
+                return cache.setdefault("cpu", self.sampler.cpu()) > float(v)
+            if t == "battery_below":
+                bat = cache.setdefault("bat", self.sampler.battery())
+                return bool(bat) and bat[0] < float(v)
+            if t == "disk_above":
+                du = cache.setdefault("disk", shutil.disk_usage("/"))
+                return 100 * du.used / du.total > float(v)
+            if t in ("wifi_lost", "wifi_back"):
+                ssid = cache.setdefault("wifi", self.sampler.wifi()[0])
+                return (ssid is None) == (t == "wifi_lost")
+            if t == "daily":
+                return datetime.now().strftime("%H:%M") == str(v).zfill(5)
+            if t == "every":
+                return time.time() - self.last.get(rule["name"], self.t0) >= float(v) * 60
+            if t == "start":
+                return rule["name"] not in self.last
+            if t in ("gpio_low", "gpio_high"):
+                pin = int(w["pin"])
+                if pin not in self.pins:
+                    from gpiozero import DigitalInputDevice
+                    self.pins[pin] = DigitalInputDevice(pin, pull_up=t == "gpio_low")
+                return self.pins[pin].value == (0 if t == "gpio_low" else 1)
+        except Exception:
+            return False
+        return False
+
+    def loop(self):
+        while True:
+            time.sleep(0.25)
+            try:
+                m = REFLEX_FILE.stat().st_mtime if REFLEX_FILE.exists() else None
+                if m != self.mtime:
+                    self.mtime, self.rules = m, reflexes_load()
+                self.tick += 1
+                cache, slow = {}, self.tick % 8 == 1  # sensors every 2 s, buttons every 0.25 s
+                for r in self.rules:
+                    if not r.get("on", True) or not r.get("name"):
+                        continue
+                    if not slow and not r.get("when", {}).get("type", "").startswith("gpio"):
+                        continue
+                    now = self.reading(r, cache)
+                    was, self.prev[r["name"]] = self.prev.get(r["name"]), now
+                    cool = float(r.get("cooldown", 60))
+                    edge = now and (not was or r["when"].get("type") == "every")
+                    if edge and time.time() - self.last.get(r["name"], 0) >= cool:
+                        self.last[r["name"]] = time.time()
+                        threading.Thread(target=self.fire, args=(r,), daemon=True).start()
+            except Exception as e:
+                console.print(Text(f"  reflexes: {e}", style=FAINT))
+
+    @staticmethod
+    def fire(r):
+        for a in r.get("then", []):
+            t = a.get("type")
+            try:
+                if t == "notify":
+                    reflex_notify(f"{r['name']}: {a.get('text', '')}")
+                elif t == "speak":
+                    speak(a.get("text", ""))
+                elif t == "gpio":
+                    gpio_tool("write", int(a["pin"]), int(a.get("value", 1)))
+                elif t == "shell":
+                    argv = ["powershell", "-NoProfile", "-Command", a["command"]] if IS_WIN else \
+                        ["bash", "-c", a["command"].replace("sudo ", "sudo -n ")]
+                    p = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=120,
+                                       stdin=subprocess.DEVNULL)
+                    out = (p.stdout + p.stderr).strip().splitlines()
+                    reflex_notify(f"{r['name']}: ran `{a['command']}` → exit {p.returncode}" +
+                                  (f" · {out[-1][:120]}" if out else ""))
+                elif t == "ask" and REFLEX_OUT["ask"]:
+                    REFLEX_OUT["ask"](a.get("text", ""))
+            except Exception as e:
+                reflex_notify(f"{r['name']}: {t} failed: {e}")
+
+
+# ───────────────────────────── cameras ─────────────────────────────
+
+def deck_camera():
+    """The Pi camera's capture command, if one is installed."""
+    return None if IS_WIN else next((c for c in ("rpicam-still", "libcamera-still") if shutil.which(c)), None)
+
+
+def deck_photo():
+    cmd = deck_camera()
+    if not cmd:
+        raise RuntimeError("no camera on the deck (rpicam-still not found)")
+    out = Path(tempfile.gettempdir()) / f"liagent-{uuid.uuid4().hex[:8]}.jpg"
+    try:
+        r = subprocess.run([cmd, "-n", "-t", "1000", "--width", "1280", "--height", "960", "-o", str(out)],
+                           capture_output=True, text=True, timeout=30)
+        if r.returncode or not out.exists():
+            raise RuntimeError((r.stderr or "camera failed").strip().splitlines()[-1][:200])
+        return out.read_bytes()
+    finally:
+        out.unlink(missing_ok=True)
+
+
+def image_part(jpeg):
+    return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()}}
+
+
+def has_images(msgs):
+    return any(isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
+               for m in msgs)
+
+
+def strip_images(msgs, keep_last=0):
+    """Copies of msgs where photos (all but the last keep_last ones) become a short text note."""
+    out, seen = [], 0
+    for m in reversed(msgs):
+        if isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"]):
+            seen += 1
+            if seen > keep_last:
+                m = dict(m, content=" ".join(p.get("text", "") for p in m["content"] if p.get("type") == "text") +
+                         " [photo no longer attached]")
+        out.append(m)
+    return out[::-1]
+
+
+# ───────────────────────────── deck mesh ─────────────────────────────
+# Decks with the same mesh key find each other on the LAN (UDP broadcast) and ask each other questions over
+# their web servers. Requests are signed with the key. A deck only runs actions that need permission for
+# another deck if "trust" is on; read-only things (status, files, apps list) always work.
+
+MESH_PORT = 48765
+MESH = {"peers": {}, "listening": False}  # name -> {"addr": "ip:port", "seen": t}
+
+
+def mesh_id(key):
+    return hashlib.sha256(("liagent-mesh:" + key).encode()).hexdigest()[:12]
+
+
+def mesh_sign(key, ts, body):
+    return hmac.new(key.encode(), f"{ts}.".encode() + body, hashlib.sha256).hexdigest()
+
+
+def mesh_listen(cfg):
+    """Collect announcements from decks with our key. One listener per machine; fine if the port is taken."""
+    if MESH["listening"] or not cfg.get("mesh_key"):
+        return
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", MESH_PORT))
+    except OSError:
+        return
+    MESH["listening"] = True
+
+    def loop():
+        me = socket.gethostname()
+        while True:
+            try:
+                data, (ip, _) = s.recvfrom(2048)
+                m = json.loads(data)
+                if m.get("id") == mesh_id(cfg.get("mesh_key", "")) and m.get("name") != me:
+                    MESH["peers"][m["name"]] = {"addr": f"{ip}:{int(m['port'])}", "seen": time.time()}
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def mesh_announce(cfg, port, stop):
+    def loop():
+        while not stop.wait(0):
+            msg = json.dumps({"liagent": VERSION, "name": socket.gethostname(), "port": port,
+                              "id": mesh_id(cfg["mesh_key"])}).encode()
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                    s.sendto(msg, ("255.255.255.255", MESH_PORT))
+            except OSError:
+                pass
+            stop.wait(20)
+
+    if cfg.get("mesh_key"):
+        threading.Thread(target=loop, daemon=True).start()
+
+
+def mesh_peers(cfg):
+    peers = {n: p["addr"] for n, p in MESH["peers"].items() if time.time() - p["seen"] < 90}
+    peers.update(cfg.get("mesh_peers", {}))  # added by address (e.g. over Tailscale, where broadcast can't reach)
+    return peers
+
+
+def mesh_ask(cfg, name, question, timeout=240):
+    peers = mesh_peers(cfg)
+    addr = peers.get(name) or next((a for n, a in peers.items() if n.lower() == name.lower()), None)
+    if not addr:
+        return f"No deck called '{name}'. Known decks: {', '.join(peers) or 'none'}."
+    body = json.dumps({"from": socket.gethostname(), "text": question}).encode()
+    ts = str(int(time.time()))
+    req = urllib.request.Request(f"http://{addr}/api/peer", data=body, method="POST", headers={
+        "Content-Type": "application/json", "X-Liagent-Ts": ts, "X-Liagent-Mesh": mesh_sign(cfg["mesh_key"], ts, body)})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read()).get("reply") or "(no reply)"
+    except urllib.error.HTTPError as e:
+        return {401: "That deck rejected the request: different mesh key.", 409: "That deck is busy, try later."}.get(
+            e.code, f"That deck answered HTTP {e.code}.")
+    except (urllib.error.URLError, OSError) as e:
+        return f"Could not reach {name} at {addr}: {getattr(e, 'reason', e)}. Is it running liagent --serve?"
+
+
 # ───────────────────────────── tool schemas ─────────────────────────────
 
 def fn(name, description, props=None, required=None):
@@ -1500,6 +1929,31 @@ TOOLS = [
         "value": {"type": "number"},
         "pull": {"type": "string", "enum": ["up", "down"], "description": "pull resistor for read"}},
        ["action", "pin"]),
+]
+TOOLS += [
+    fn("camera", "Take a photo and look at it: the deck's Pi camera, or the user's phone (through the web UI or "
+                 "Discord, they take it). Use it to see things: wiring on a breadboard, a screen, a device's LEDs.",
+       {"source": {"type": "string", "enum": ["deck", "phone"]},
+        "why": {"type": "string", "description": "What to photograph, in the user's language"}}, ["source", "why"]),
+    fn("add_reflex", "Add a reflex: a rule the deck checks by itself, without the model. Use for 'if/when/every ...' "
+                     "requests. when.type: " + "; ".join(f"{k} = {v}" for k, v in WHEN.items()) +
+                     ". then[].type: " + "; ".join(f"{k} = {v}" for k, v in THEN.items()) + ".",
+       {"name": {"type": "string", "description": "short unique name"},
+        "when": {"type": "object", "properties": {"type": {"type": "string", "enum": list(WHEN)},
+                                                  "value": {"type": "string"}, "pin": {"type": "integer"}},
+                 "required": ["type"]},
+        "then": {"type": "array", "items": {"type": "object", "properties": {
+            "type": {"type": "string", "enum": list(THEN)}, "text": {"type": "string"},
+            "command": {"type": "string"}, "pin": {"type": "integer"}, "value": {"type": "integer"}},
+            "required": ["type"]}},
+        "cooldown": {"type": "integer", "description": "seconds before it can fire again, default 60"}},
+       ["name", "when", "then"]),
+    fn("list_reflexes", "List the deck's reflexes."),
+    fn("remove_reflex", "Delete a reflex by name.", {"name": {"type": "string"}}, ["name"]),
+    fn("list_decks", "Other liagent decks this one can talk to (same mesh key)."),
+    fn("ask_deck", "Ask another deck's agent something (e.g. its temperature, or to do a task there). "
+                   "Returns its answer.",
+       {"name": {"type": "string"}, "question": {"type": "string"}}, ["name", "question"]),
 ]
 if IS_WIN:  # no GPIO on a PC
     TOOLS = [t for t in TOOLS if t["function"]["name"] != "gpio"]
@@ -2004,6 +2458,10 @@ class Agent:
         self.notes = []       # things to tell the model with the next user message (e.g. an /undo)
         self.cwd = str(Path.home())
         self.stop = threading.Event()  # set by the web UI / Discord "stop" button
+        self.photos = []          # photos taken during this step, sent to the model after the tool results
+        self.saw_wiring = False   # a photo was taken this session (GPIO safety check)
+        self.wiring_asked = set()
+        self.preapproved = False  # internal actions (/undo's sudo script) skip the permission menu
         self.client = None
         self.connect()
 
@@ -2100,7 +2558,7 @@ class Agent:
     def reply_lang(self):
         """Language of the user's latest message (models drift otherwise)."""
         for m in reversed(self.messages):
-            if m["role"] == "user":
+            if m["role"] == "user" and isinstance(m["content"], str):  # skip photo messages
                 t = m["content"]
                 if re.search(r"[А-Яа-яЁё]", t):
                     return "Russian"
@@ -2168,7 +2626,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         msgs = self.messages[-MAX_HISTORY:]
         while msgs and msgs[0]["role"] != "user":  # never start in the middle of a tool exchange
             msgs = msgs[1:]
-        return msgs
+        return strip_images(msgs, keep_last=1)  # old photos cost a lot of tokens
 
     def repair(self):
         """After an interrupt: give every pending tool call a result so the history stays valid."""
@@ -2207,7 +2665,11 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                     self.cfg["no_stream"] = True
                     save_config(self.cfg)
                     continue
-                if e.status == 401:
+                if e.status in (400, 404, 415, 422) and has_images(msgs):
+                    self.messages[:] = strip_images(self.messages)
+                    fail(f"[{WARN}]✗ This model can't look at photos.[/] Pick a vision model with [{ACCENT}]/model[/] "
+                         "(e.g. meta-llama/llama-4-scout-17b-16e-instruct on groq, any gemini), then ask again.")
+                elif e.status == 401:
                     fail(f"[red]✗ Invalid API key.[/] Set a new one: [{ACCENT}]/key[/]")
                 elif e.status == 404:
                     fail(f"[red]✗ Model '{self.model}' not found.[/] Pick another: [{ACCENT}]/model[/]")
@@ -2285,6 +2747,10 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                     self.check_stop()
                     result = self.exec_tool(tc["function"]["name"], tc["function"]["arguments"])
                     self.messages.append({"role": "tool", "tool_call_id": tc["id"], "content": clip(result)})
+                if self.photos:
+                    self.messages.append({"role": "user", "content": [
+                        {"type": "text", "text": "[the photo(s) from the camera tool]"}, *self.photos]})
+                    self.photos = []
             fail(f"[{WARN}]Too many steps in a row — paused. Say 'continue' to go on.[/]")
         except KeyboardInterrupt:
             self.repair()
@@ -2299,8 +2765,10 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
     # -- permissions --
     def permit(self, title, body, allow_key, allow_label):
         """Returns (allowed: bool, feedback: str|None)."""
-        if self.cfg.get("auto_approve") or allow_key in self.allowed:
+        if self.preapproved or self.cfg.get("auto_approve") or allow_key in self.allowed:
             return True, None
+        if remote() and (REMOTE.hub.origin or "").startswith("peer:") and not self.cfg.get("mesh_trust"):
+            return False, "This deck doesn't run actions for other decks (mesh trust is off). Only read-only tools."
         if remote():
             c = REMOTE.hub.ask(title, body, ["Yes", "Always", "No"])
             self.check_stop()
@@ -2398,6 +2866,12 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 os.chmod(askpass, 0o700)
                 command = SUDO_RE.sub(r"\1sudo -A", command)
                 env["SUDO_ASKPASS"] = askpass
+        snap = None
+        if RISKY_RE.search(original) and not self.preapproved:
+            try:
+                snap = Snapshot(original, self.cwd)
+            except Exception as e:
+                tool_out(f"no undo snapshot: {e}", style=FAINT)
         marker = "__NYX_CWD__"
         if IS_WIN:
             script = ("[Console]::OutputEncoding = [Text.Encoding]::UTF8; $OutputEncoding = [Text.Encoding]::UTF8\n"
@@ -2420,11 +2894,13 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         except subprocess.TimeoutExpired as e:
             out = e.stdout if isinstance(e.stdout, str) else ""
             out = out.replace(pw, "******") if pw else out
+            self.remember_snapshot(snap)
             tool_out(f"timed out after {SHELL_TIMEOUT}s", style=WARN)
             return f"Timed out after {SHELL_TIMEOUT}s — the command did not finish (maybe waiting for input, or it is a GUI/long-running program: use open_app for those).\n{out or ''}"
         finally:
             if askpass:
                 os.unlink(askpass)
+        self.remember_snapshot(snap)
         out = r.stdout or ""
         if pw:  # belt and braces: the password must never reach the screen log or the model
             out, r.stderr = out.replace(pw, "******"), (r.stderr or "").replace(pw, "******")
@@ -2438,7 +2914,8 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         if r.returncode == 0:
             tool_out(combined or "(empty)")
             try:
-                learn_add(original, why)
+                if not self.preapproved:
+                    learn_add(original, why)
             except OSError:
                 pass
         else:
@@ -2527,6 +3004,15 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         if not 0 <= pin <= 27:
             return "Pin must be BCM 0..27"
         desc = f"GPIO{pin} · {action}" + (f" {value}" if value is not None else "")
+        if action in ("write", "pwm", "blink") and self.cfg.get("wiring_check", True) and not self.saw_wiring \
+                and pin not in self.wiring_asked and self.camera_ok():
+            self.wiring_asked.add(pin)
+            tool_line("GPIO", f"GPIO{pin}: checking the wiring first", mark="◇")
+            return (f"Safety rule: before driving GPIO{pin} for the first time, look at the wiring. Call camera "
+                    f"(source deck or phone) with why='photo of the breadboard / wiring for GPIO{pin}'. Check: LED "
+                    "long leg to the pin, a 220-330 ohm resistor in series, the short leg to GND, nothing joins 5V "
+                    "to a GPIO pin. Tell the user what you see. If it looks right, retry this gpio call; if not, "
+                    "don't: explain how to fix it. If the user can't take a photo, just retry.")
         if action in ("write", "pwm", "blink"):
             ok, fb = self.permit("GPIO", desc, "gpio", "Yes, and don't ask again for GPIO this session")
             if not ok:
@@ -2618,6 +3104,8 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         if not self.undo_stack:
             tool_out("nothing to undo — only file writes can be undone, not shell commands")
             return
+        if isinstance(self.undo_stack[-1], dict):
+            return self.undo_shell(self.undo_stack[-1])
         path, prev = self.undo_stack[-1]
         what = f"restore the previous version of {short_path(path)}" if prev is not None \
             else f"delete {short_path(path)} (it was created by the agent)"
@@ -2633,6 +3121,154 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         self.undo_stack.pop()
         self.notes.append(f"Note: I reverted your last change to {path} with /undo.")
         tool_line("undone", short_path(path), mark="↶", style=ACCENT2)
+
+    def remember_snapshot(self, snap):
+        if not snap:
+            return
+        entry = snap.finish()
+        if entry:
+            self.undo_stack.append(entry)
+            tool_line("undo saved", " · ".join(entry["notes"])[:150], mark="↶", style=FAINT)
+        if snap.skipped:
+            tool_out("not saved for undo: " + ", ".join(snap.skipped), style=WARN)
+
+    def undo_shell(self, entry):
+        body = f"$ {entry['cmd']}\n" + "\n".join("· " + n for n in entry["notes"])
+        ok = REMOTE.hub.ask("Undo shell command", body, ["Yes", "No"]) if remote() else \
+            choose(["Yes, undo", "No"], title="Undo shell command", body=body)
+        if ok != 0:
+            return
+        try:
+            undo_files(entry)
+        except OSError as e:
+            fail(f"[red]✗ undo: {escape(str(e))}[/]")
+            return
+        if entry["script"]:
+            self.preapproved = True
+            try:
+                res = self.tool_run_shell("\n".join(entry["script"]), why="undo")
+            finally:
+                self.preapproved = False
+            if not res.startswith("exit code 0"):
+                fail("[red]✗ undo did not finish[/] — the steps are kept, /undo again after fixing the cause")
+                return
+        self.undo_stack.pop()
+        self.notes.append(f"Note: I undid the shell command `{entry['cmd']}` with /undo ({'; '.join(entry['notes'])}).")
+        tool_line("undone", entry["cmd"][:100], mark="↶", style=ACCENT2)
+
+    def camera_ok(self):
+        hub = getattr(REMOTE, "hub", None)
+        return bool(deck_camera() or (hub and hub.can_photo()))
+
+    def tool_camera(self, source="deck", why=""):
+        hub = getattr(REMOTE, "hub", None)
+        if source == "phone" or not deck_camera():
+            if not hub or not hub.can_photo():
+                return ("No camera available. The phone camera works when the user talks to the deck through the "
+                        "web UI (/web) or Discord; the deck needs a Pi camera (rpicam-still).")
+            jpeg = hub.photo(why)
+            if not jpeg:
+                return "The user didn't send a photo."
+        else:
+            ok, fb = self.permit("Camera", why or "take a photo", "camera", "Yes, and don't ask again for the camera")
+            if not ok:
+                return self.denied(fb)
+            with Thinking("Taking a photo"):
+                jpeg = deck_photo()
+        self.photos.append(image_part(jpeg))
+        self.saw_wiring = True
+        tool_line("Camera", f"{source} · {len(jpeg) // 1024} KB · {why}")
+        return "Photo taken. It is attached in the next message: look at it and describe what matters."
+
+    def tool_add_reflex(self, name, when, then, cooldown=60):
+        rule = {"name": str(name)[:40], "when": when, "then": then, "cooldown": int(cooldown or 60), "on": True}
+        if when.get("type") not in WHEN or not then or any(a.get("type") not in THEN for a in then):
+            return f"Error: when.type must be one of {list(WHEN)}, then[].type one of {list(THEN)}"
+        ok, fb = self.permit(f"Reflex · {rule['name']}", reflex_text(rule), "reflex",
+                             "Yes, and don't ask again for reflexes this session")
+        if not ok:
+            return self.denied(fb)
+        rules = [r for r in reflexes_load() if r.get("name") != rule["name"]] + [rule]
+        reflexes_save(rules)
+        tool_line("Reflex", reflex_text(rule), mark="⚡", style=WARN)
+        return f"Added. It runs whenever liagent is running (chat, --serve or the service). {reflex_text(rule)}"
+
+    def tool_list_reflexes(self):
+        rules = reflexes_load()
+        tool_line("Reflexes", f"{len(rules)}")
+        return "\n".join(f"{r['name']} ({'on' if r.get('on', True) else 'off'}): {reflex_text(r)}" for r in rules) \
+            or "No reflexes yet."
+
+    def tool_remove_reflex(self, name):
+        rules = reflexes_load()
+        keep = [r for r in rules if r.get("name") != name]
+        reflexes_save(keep)
+        tool_line("Reflex", f"removed {name}", mark="✧")
+        return f"Removed {len(rules) - len(keep)}."
+
+    def tool_list_decks(self):
+        if not self.cfg.get("mesh_key"):
+            return "Deck mesh is not set up: the user runs /mesh on each deck and gives them the same key."
+        peers = mesh_peers(self.cfg)
+        tool_line("Decks", ", ".join(peers) or "none found")
+        return "\n".join(f"{n} at {a}" for n, a in peers.items()) or \
+            "No other decks found. They must run liagent --serve with the same mesh key, on the same network."
+
+    def tool_ask_deck(self, name, question):
+        if not self.cfg.get("mesh_key"):
+            return "Deck mesh is not set up (/mesh)."
+        with Thinking(f"Asking {name}"):
+            reply = mesh_ask(self.cfg, name, question)
+        tool_line("Deck", f"{name} · {question[:80]}")
+        tool_out(reply)
+        return reply
+
+    def reflex_menu(self):
+        rules = reflexes_load()
+        if not rules:
+            tool_out("no reflexes yet — say things like \"if the CPU goes over 75 °C, tell me\" or "
+                     "\"when the button on GPIO27 is pressed, say the time\"")
+            return
+        c = choose([f"{'●' if r.get('on', True) else '○'} {r['name']:<14} {reflex_text(r)}"[:100] for r in rules],
+                   title="Reflexes · enter toggles on/off", hint="↑↓ move · enter toggle · esc close")
+        if c is not None:
+            act = choose(["Turn " + ("off" if rules[c].get("on", True) else "on"), "Delete", "Cancel"],
+                         title=rules[c]["name"])
+            if act == 0:
+                rules[c]["on"] = not rules[c].get("on", True)
+            elif act == 1:
+                rules.pop(c)
+            reflexes_save(rules)
+
+    def mesh_menu(self):
+        cfg = self.cfg
+        peers = mesh_peers(cfg) if cfg.get("mesh_key") else {}
+        c = choose(["Show this deck's mesh key", "Paste the key from another deck", "Add a deck by address",
+                    f"Trust actions requested by other decks: {'on' if cfg.get('mesh_trust') else 'off'}"],
+                   title=f"Deck mesh · {len(peers)} deck(s): {', '.join(peers) or 'none yet'}")
+        if c == 0:
+            if not cfg.get("mesh_key"):
+                cfg["mesh_key"] = secrets.token_urlsafe(16)
+                save_config(cfg)
+            tool_line("mesh key", cfg["mesh_key"], mark="◆", style=ACCENT)
+            tool_out("give every deck the same key (/mesh → paste); they need liagent --serve or the service running")
+        elif c == 1:
+            k = text_input("mesh key", password=True)
+            if k:
+                cfg["mesh_key"] = k.strip()
+                save_config(cfg)
+                tool_line("mesh", "key saved", mark="✓", style="green")
+        elif c == 2:
+            name, addr = text_input("deck name"), text_input("address (ip:port, e.g. 100.64.0.5:8765)")
+            if name and addr:
+                cfg.setdefault("mesh_peers", {})[name] = addr
+                save_config(cfg)
+        elif c == 3:
+            cfg["mesh_trust"] = not cfg.get("mesh_trust")
+            save_config(cfg)
+            tool_line("mesh trust", "on: other decks may ask for actions (you still see them)" if cfg["mesh_trust"]
+                      else "off: other decks get read-only answers")
+        mesh_listen(cfg)
 
     # -- slash commands --
     def pick_model(self):
@@ -2689,6 +3325,14 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             self.memory_menu()
         elif cmd == "rain":
             rain()
+        elif cmd == "reflexes":
+            self.reflex_menu()
+        elif cmd == "mesh":
+            self.mesh_menu()
+        elif cmd == "wiring":
+            self.cfg["wiring_check"] = not self.cfg.get("wiring_check", True)
+            save_config(self.cfg)
+            tool_line("wiring check", "on: a photo before the first GPIO write" if self.cfg["wiring_check"] else "off")
         elif cmd == "web":
             serve(self, web_port=int(arg) if arg.isdigit() else self.cfg.get("web_port", 8765))
         elif cmd == "discord":
@@ -2788,6 +3432,8 @@ class Hub:
         self.origin = None     # "web" or "discord:<channel id>" while a turn runs
         self.sampler = Sampler()
         self.started = time.time()
+        self.clients = 0            # open web UI pages
+        self.shots = {}             # capture id -> {"done": Event, "jpeg": bytes|None}
 
     @property
     def busy(self):
@@ -2842,6 +3488,55 @@ class Hub:
         if self.busy:
             self.agent.stop.set()
 
+    def can_photo(self):
+        return self.clients > 0 or any(getattr(f, "users", None) for f in self.fronts)
+
+    def photo(self, why, timeout=300):
+        """Ask whoever is remote for a photo (web UI camera button or a Discord attachment)."""
+        cid = uuid.uuid4().hex[:12]
+        slot = self.shots[cid] = {"done": threading.Event(), "jpeg": None}
+        self.publish("capture", cap=cid, why=why)
+        console.print(Text.assemble(("📷 ", WARN), (why, "bold"), ("  · waiting for a photo", FAINT)))
+        end = time.monotonic() + timeout
+        while not slot["done"].wait(0.4):
+            if self.agent.stop.is_set() or time.monotonic() > end:
+                break
+        self.shots.pop(cid, None)
+        self.publish("captured", cap=cid, ok=bool(slot["jpeg"]))
+        return slot["jpeg"]
+
+    def give_photo(self, jpeg, cid=None):
+        cid = cid or next(iter(self.shots), None)
+        slot = self.shots.get(cid)
+        if not slot or slot["done"].is_set():
+            return False
+        slot["jpeg"] = jpeg or None
+        slot["done"].set()
+        return True
+
+    def notify(self, text):
+        console.print(Text.assemble(("⚡ ", f"bold {WARN}"), text))
+        self.publish("notify", text=text)
+
+    def reflex_ask(self, text):
+        for _ in range(120):  # wait for a running turn to finish, up to 10 minutes
+            if self.run(text, "reflex", "reflex"):
+                return
+            time.sleep(5)
+
+    def peer(self, sender, text, timeout=230):
+        """A question from another deck: run it as a turn and return the reply text."""
+        start = self.seq
+        if not self.run(text, f"peer:{sender}", f"deck {sender}"):
+            return None
+        end, replies = time.monotonic() + timeout, []
+        while time.monotonic() < end:
+            evs = [e for e in self.events_after(start, 2) if e.get("origin") == f"peer:{sender}"]
+            replies = [e["text"] for e in evs if e["kind"] in ("say", "error")]
+            if any(e["kind"] == "done" for e in evs):
+                break
+        return "\n\n".join(replies) or "(no reply)"
+
     def run(self, text, origin, who=""):
         """Start a turn in the background. False if one is already running."""
         text = text.strip()[:8000]
@@ -2851,6 +3546,10 @@ class Hub:
         def work():
             REMOTE.hub, self.origin = self, origin
             self.agent.stop.clear()
+            # another deck's question gets its own short conversation, not the user's chat
+            saved = self.agent.messages if origin.startswith("peer:") else None
+            if saved is not None:
+                self.agent.messages = []
             try:
                 self.publish("user", text=text, who=who)
                 src = who or origin.split(":")[0]
@@ -2859,6 +3558,8 @@ class Hub:
             except Exception as e:
                 fail(f"[red]✗ {type(e).__name__}:[/] {escape(str(e))}")
             finally:
+                if saved is not None:
+                    self.agent.messages = saved
                 self.publish("done")
                 self.origin = REMOTE.hub = None
                 self.agent.stop.clear()
@@ -2891,6 +3592,10 @@ class Hub:
                 (f"\n… +{len(ids) - 80} more" if len(ids) > 80 else "") + "\n```")
         elif cmd == "undo":
             a.undo()
+        elif cmd == "reflexes":
+            rules = reflexes_load()
+            say("\n".join(f"- **{r['name']}** {'' if r.get('on', True) else '(off) '}{reflex_text(r)}" for r in rules)
+                or "No reflexes yet. Say things like \"if the CPU goes over 75 °C, tell me\".")
         elif cmd == "memory":
             facts = memory_load()
             say("\n".join(f"- {f['text']}" for f in facts) if facts else
@@ -2933,6 +3638,7 @@ REMOTE_COMMANDS = {
     "/learn": "your command cheatsheet",
     "/undo": "revert the last file change",
     "/yolo": "toggle auto-approve",
+    "/reflexes": "if-then rules",
     "/clear": "new conversation",
     "/help": "help",
 }
@@ -3139,6 +3845,13 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
             self._send(404, "{}")
 
     def events(self, last):
+        self.hub.clients += 1
+        try:
+            self._events(last)
+        finally:
+            self.hub.clients -= 1
+
+    def _events(self, last):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-store")
@@ -3157,12 +3870,14 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
+        if urllib.parse.urlsplit(self.path).path == "/api/peer":
+            return self.peer()
         # the custom header can't be sent cross-site without a CORS preflight we never answer: no CSRF
         if not self._authed() or self.headers.get("X-Liagent") != "1":
             return self._send(401, "{}")
         n = int(self.headers.get("Content-Length") or 0)
         try:
-            body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+            body = json.loads(self.rfile.read(min(n, 12 * 2**20)) or b"{}")
         except ValueError:
             return self._send(400, "{}")
         path, hub = urllib.parse.urlsplit(self.path).path, self.hub
@@ -3174,8 +3889,39 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
         elif path == "/api/stop":
             hub.stop()
             self._json({"ok": True})
+        elif path == "/api/photo":
+            try:
+                jpeg = base64.b64decode(str(body.get("data", "")).split(",")[-1]) if body.get("data") else None
+            except ValueError:
+                jpeg = None
+            self._json({"ok": hub.give_photo(jpeg, body.get("cap"))})
         else:
             self._send(404, "{}")
+
+
+def _peer(self):
+    """POST /api/peer from another deck: signed with the shared mesh key, no cookie."""
+    key = self.hub.agent.cfg.get("mesh_key")
+    n = int(self.headers.get("Content-Length") or 0)
+    raw = self.rfile.read(min(n, 65536))
+    ts = self.headers.get("X-Liagent-Ts", "0")
+    good = key and ts.isdigit() and abs(time.time() - int(ts)) < 120 and \
+        hmac.compare_digest(self.headers.get("X-Liagent-Mesh", ""), mesh_sign(key, ts, raw))
+    if not good:
+        return self._send(401, "{}")
+    try:
+        body = json.loads(raw)
+        sender = re.sub(r"[^\w.-]", "", str(body["from"]))[:40] or "deck"
+        text = str(body["text"])[:4000]
+    except (ValueError, KeyError, TypeError):
+        return self._send(400, "{}")
+    reply = self.hub.peer(sender, text)
+    if reply is None:
+        return self._send(409, "{}")
+    self._json({"reply": reply})
+
+
+WebHandler.peer = _peer
 
 
 class WebServer(http.server.ThreadingHTTPServer):
@@ -3329,7 +4075,7 @@ class Discord:
         self.token, self.users = conf["token"], set(conf.get("users", []))
         self.code, self.tries = f"{secrets.randbelow(10**6):06d}", 0   # pairing code, shown on the deck only
         self.me, self.alive, self.ws = None, True, None
-        self.buf, self.asks, self.typed = [], {}, 0.0
+        self.buf, self.asks, self.typed, self.dms = [], {}, 0.0, {}
 
     def api(self, method, path, body=None):
         return discord_api(self.token, method, path, body)
@@ -3345,8 +4091,23 @@ class Discord:
         if text.strip():
             self.post(channel, text)
 
+    def dm(self, text):
+        for uid in list(self.users):
+            try:
+                if uid not in self.dms:
+                    self.dms[uid] = self.api("POST", "/users/@me/channels", {"recipient_id": uid})["id"]
+                self.post(self.dms[uid], text)
+            except Exception as e:
+                console.print(Text(f"  discord dm: {e}", style=FAINT))
+
     def on_event(self, ev):
-        origin = ev.get("origin") or ""
+        origin, k = ev.get("origin") or "", ev["kind"]
+        if k == "notify":
+            return self.dm(f"⚡ {ev['text']}")
+        if origin == "reflex" and k in ("say", "error"):
+            return self.dm(("⚡ " if k == "say" else "⚠️ ") + ev["text"])
+        if k == "capture" and not origin.startswith("discord:") and not self.hub.clients:
+            return self.dm(f"📷 {ev['why']} — send a photo here (or `skip`)")
         if not origin.startswith("discord:"):
             return
         ch, k = origin.split(":", 1)[1], ev["kind"]
@@ -3378,6 +4139,8 @@ class Discord:
             ch2, mid, text = self.asks.pop(ev["ask"])
             self.api("PATCH", f"/channels/{ch2}/messages/{mid}", {"content": f"{text}\n→ **{ev['label']}**",
                                                                    "components": []})
+        elif k == "capture":
+            self.flush(ch, f"📷 {ev['why']} — send a photo here (or `skip`)")
         elif k == "done":
             self.flush(ch)
 
@@ -3474,6 +4237,18 @@ class Discord:
             elif not d.get("guild_id"):
                 self.post(ch, "🔒 This deck isn't paired with you. Send the 6-digit code shown on the deck.")
             return
+        if self.hub.shots:  # the agent is waiting for a photo
+            img = next((x for x in d.get("attachments", []) if (x.get("content_type") or "").startswith("image/")), None)
+            if img or text.lower() in ("skip", "пропустить", "нет"):
+                jpeg = None
+                if img and img.get("size", 0) <= 6 * 2**20:
+                    with urllib.request.urlopen(urllib.request.Request(img["url"], headers={
+                            "User-Agent": f"{NAME}/{VERSION}"}), timeout=30) as r:
+                        jpeg = r.read()
+                elif img:
+                    return self.post(ch, "📷 That photo is over 6 MB — send a smaller one.")
+                self.hub.give_photo(jpeg)
+                return
         if text.lower() in ("stop", "/stop", "стоп"):
             self.hub.stop()
             return self.post(ch, "⏹ stopping…" if self.hub.busy else "nothing to stop")
@@ -3549,6 +4324,14 @@ def serve(agent, web_port=None, discord=False):
                                                (f"  ({len(bot.users)} paired)" if bot.users else "", FAINT))))
     if not rows:
         return
+    old_out = dict(REFLEX_OUT)
+    REFLEX_OUT.update(notify=hub.notify, ask=lambda t: threading.Thread(target=hub.reflex_ask, args=(t,),
+                                                                         daemon=True).start())
+    mesh_stop = threading.Event()
+    if srv and agent.cfg.get("mesh_key"):
+        mesh_listen(agent.cfg)
+        mesh_announce(agent.cfg, web_port, mesh_stop)
+        rows.append(("mesh", f"on · {len(mesh_peers(agent.cfg))} other deck(s) known"))
     g = Table.grid(padding=(0, 2))
     g.add_column(style=f"bold {ACCENT2}", no_wrap=True)
     g.add_column(overflow="fold")
@@ -3569,6 +4352,8 @@ def serve(agent, web_port=None, discord=False):
     except KeyboardInterrupt:
         pass
     finally:
+        REFLEX_OUT.update(old_out)
+        mesh_stop.set()
         agent.stop.set()
         if bot:
             bot.alive = False
@@ -3635,7 +4420,7 @@ white-space:pre-wrap;word-break:break-all}pre code{background:none;padding:0}
 border-radius:0;padding:0 0 0 12px;max-height:16em;overflow:auto}
 details summary{color:var(--d);cursor:pointer;list-style:none;padding-left:13px}details summary:hover{color:var(--t)}
 .diff .p{color:#7fb77e}.diff .m{color:#d16969}
-.err{color:#d16969}
+.err{color:#d16969}.nt{color:var(--a)}
 .ask{border:1px solid var(--l);border-radius:4px;padding:10px 12px}.ask .t{color:#fff}
 .ask pre{background:none;border:0;padding:4px 0;margin:0;color:var(--t)}
 .btns{display:flex;gap:18px;margin-top:4px}.btns button{all:unset;cursor:pointer;color:var(--d)}
@@ -3661,7 +4446,7 @@ kbd{font:inherit}
 <script>
 const $=s=>document.querySelector(s),log=$('#log'),main=$('#m'),E=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-Liagent':'1'},body:JSON.stringify(b||{})});
-const boot=Date.now(),hint='ask your deck anything · <b>/</b> for commands';let logo='',cpuh=[],last=0,t0=0,busy=false,ask=null,keys='',cmds={},sel=0,hits=[],hist=JSON.parse(localStorage.lh||'[]'),hp=-1;
+const boot=Date.now(),hint='ask your deck anything · <b>/</b> for commands';let cam=null,logo='',cpuh=[],last=0,t0=0,busy=false,ask=null,keys='',cmds={},sel=0,hits=[],hist=JSON.parse(localStorage.lh||'[]'),hp=-1;
 function md(s){return String(s).split(/```[^\n]*\n?/).map((p,i)=>{if(i%2)return'<pre><code>'+E(p.replace(/\n$/,''))+'</code></pre>';
 const h=E(p).replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>');
 return h.split(/\n{2,}/).map(b=>{const L=b.split('\n').filter(l=>l.trim());if(L.length&&L.every(l=>/^\s*[-*•] /.test(l)))
@@ -3674,6 +4459,9 @@ function type(d,t){const n=Math.max(1,Math.min(28,t.length/6|0));let k=0;d.class
 function add(html,cls){$('#hi')?.remove();const d=document.createElement('div');d.className=cls||'';d.innerHTML=html;
 const near=main.scrollHeight-main.scrollTop-main.clientHeight<150;log.appendChild(d);if(near)main.scrollTop=main.scrollHeight;return d}
 function answer(i){if(ask)post('/api/answer',{ask,choice:i})}
+function shoot(cap,f){const r=new FileReader();r.onload=()=>{const im=new Image();im.onload=()=>{const k=Math.min(1,1280/Math.max(im.width,im.height)),
+c=document.createElement('canvas');c.width=im.width*k|0;c.height=im.height*k|0;c.getContext('2d').drawImage(im,0,0,c.width,c.height);
+post('/api/photo',{cap,data:c.toDataURL('image/jpeg',.82)})};im.src=r.result};r.readAsDataURL(f)}
 function ev(e){last=Math.max(last,e.id);const k=e.kind;
 if(k=='user')add(E(e.text)+(e.who&&e.who!='web'?'<small>'+E(e.who)+'</small>':''),'u');
 else if(k=='say'){if(Date.now()-boot>1500)type(add('','ai'),e.text);else deco(add(md(e.text),'ai'))}
@@ -3686,6 +4474,13 @@ else if(k=='ask'){ask=e.ask;keys=e.options.map(o=>o[0].toLowerCase()).join('');
 const d=add('<div class=t>'+E(e.title)+'</div>'+(e.body?'<pre>'+E(e.body)+'</pre>':'')+'<div class=btns>'+
 e.options.map((o,i)=>'<button data-i='+i+'><kbd>'+keys[i]+'</kbd> '+E(o.toLowerCase())+'</button>').join('')+'</div>','ask');d.id='a'+e.ask;
 d.querySelectorAll('button').forEach(b=>b.onclick=()=>answer(+b.dataset.i))}
+else if(k=='capture'){const d=add('<div class=t>camera · '+E(e.why)+'</div><div class=btns><button><kbd>c</kbd> take photo</button>'+
+'<button><kbd>s</kbd> skip</button></div><input type=file accept="image/*" capture=environment hidden>','ask');d.id='c'+e.cap;
+const [b1,b2]=d.querySelectorAll('button'),fi=d.querySelector('input');b1.onclick=()=>fi.click();
+b2.onclick=()=>post('/api/photo',{cap:e.cap});fi.onchange=()=>fi.files[0]&&shoot(e.cap,fi.files[0]);cam=e.cap}
+else if(k=='captured'){if(cam==e.cap)cam=null;const d=$('#c'+e.cap);if(d){d.classList.add('done');
+d.querySelector('.btns').outerHTML='<div class=res>→ '+(e.ok?'photo sent':'no photo')+'</div>'}}
+else if(k=='notify')add('⚡ '+E(e.text),'tl nt');
 else if(k=='answered'){if(ask==e.ask)ask=null;const d=$('#a'+e.ask);if(d){d.classList.add('done');d.querySelector('.btns').outerHTML='<div class=res>→ '+E(e.label.toLowerCase())+'</div>'}}
 else if(k=='busy'){busy=true;$('#busy').classList.add('on');$('#bl').textContent=e.label;t0=t0||Date.now()}
 else if(k=='done'){busy=false;$('#busy').classList.remove('on');t0=0}
@@ -3720,6 +4515,7 @@ if(!open&&e.key=='ArrowDown'&&hp>=0&&q.selectionStart==q.value.length){e.prevent
 if(e.key=='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();send(q.value)}};
 q.oninput=()=>{grow();sel=0;menu()};
 document.onkeydown=e=>{if(e.key=='Escape'&&busy){post('/api/stop');return}
+if(cam&&!ask&&(e.key=='c'||e.key=='s')&&(document.activeElement!=q||!q.value)){e.preventDefault();const d=$('#c'+cam);d&&d.querySelectorAll('button')[e.key=='c'?0:1].click();return}
 if(ask&&e.key&&e.key.length==1&&keys.includes(e.key)&&(document.activeElement!=q||!q.value)){e.preventDefault();answer(keys.indexOf(e.key))}};
 connect();state();setInterval(state,3000);
 </script></body></html>"""
@@ -3774,6 +4570,8 @@ def main():
         agent = Agent()
         welcome(agent)
         port = int(rest[0]) if mode == "--web" and rest[:1] and rest[0].isdigit() else cfg.get("web_port", 8765)
+        ReflexEngine()
+        mesh_listen(agent.cfg)
         serve(agent, web_port=port if mode in ("--web", "--serve") else None,
               discord=mode == "--discord" or (mode == "--serve" and bool(agent.cfg.get("discord", {}).get("token"))))
         return
@@ -3788,12 +4586,39 @@ def main():
         if not e.current_buffer.text:
             e.app.exit(result="/talk")
 
+    asks = deque()
+
+    def above_prompt(text):  # print over the idle prompt without breaking it
+        app = session.app
+        r = Text.assemble(("⚡ ", f"bold {WARN}"), text)
+        if app.is_running and app.loop:
+            app.loop.call_soon_threadsafe(lambda: run_in_terminal(lambda: console.print(r)))
+        else:
+            console.print(r)
+
+    def reflex_ask(text):  # run it now if the prompt is idle and empty, else after the current turn
+        asks.append(text)
+        app = session.app
+        if app.is_running and app.loop and not app.current_buffer.text:
+            app.loop.call_soon_threadsafe(lambda: app.exit(result=""))
+
+    REFLEX_OUT.update(notify=above_prompt, ask=reflex_ask)
     session = PromptSession(
         history=FileHistory(str(DATA_DIR / "input_history")),
         completer=SlashCompleter(), complete_while_typing=True,
         style=STYLE, bottom_toolbar=agent.toolbar, key_bindings=keys,
     )
+    ReflexEngine()
+    mesh_listen(agent.cfg)
     while True:
+        while asks:
+            text = asks.popleft()
+            console.print(Text.assemble(("⚡ reflex ", f"bold {WARN}"), (text, "white")))
+            try:
+                agent.turn(text)
+            except KeyboardInterrupt:
+                pass
+            console.print()
         try:
             line = session.prompt([("class:prompt", "❯ ")]).strip()
         except KeyboardInterrupt:

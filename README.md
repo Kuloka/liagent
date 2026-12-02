@@ -29,10 +29,28 @@ Type `/` for the menu. Ctrl+C stops a reply, Ctrl+D quits.
 | `/model` `/provider` `/key` | pick a model (folders + search) · switch provider and key |
 | `/talk` (ctrl+space, F2) `/speak` | voice input · read replies aloud (offline) |
 | `/hud` `/status` `/wifi` | live dashboard · status snapshot · scan and connect |
-| `/memory` `/learn` `/undo` | remembered facts · cheatsheet and quiz · revert the last file change |
+| `/memory` `/learn` `/undo` | remembered facts · cheatsheet and quiz · undo the last file change *or shell command* |
+| `/reflexes` `/mesh` `/wiring` | if-then rules · your other decks · photo check before GPIO (below) |
 | `/theme` `/icons` `/fx` `/rain` | colors · language icons (emoji / Nerd Font / tags) · animations · screensaver |
 | `/web` `/discord` | control the deck from your phone or from Discord (below) |
 | `/clear` `/yolo` `/exit` | new chat · run without asking (careful) · quit |
+
+## What makes it different
+- **Undo for shell commands.** Before a command that changes things (`apt`, `rm`, `mv`, `systemctl`, `>` …) it
+  copies the files the command names (up to 50 MB) and notes installed packages and service states. `/undo`
+  puts them back: files from the copies, packages with `apt-get`, services with `systemctl`.
+- **Reflexes.** Say "if the CPU goes over 75 °C, tell me on Discord" or "when the button on GPIO27 is pressed,
+  say the time". The model turns it into a rule once. After that a small local loop checks it, with no model
+  calls and no internet. Triggers: temperature, CPU, battery, disk, a GPIO button, Wi-Fi lost or back, a daily
+  time, every N minutes. Actions: notify (terminal, web, Discord DM), speak, shell, GPIO, or a request to the agent.
+- **Your phone is the deck's camera.** "Look at my breadboard": the web UI shows a *take photo* button (or the
+  bot asks for a photo in Discord), and the model sees it. A Pi camera works too (`rpicam-still`). You need a
+  model that can see images, e.g. `meta-llama/llama-4-scout-17b-16e-instruct` on Groq or any Gemini.
+- **Wiring check before GPIO.** Before it first drives a pin, it asks for a photo of the breadboard and checks the
+  LED polarity, the resistor and the GND wire. If the wiring is wrong it won't switch the pin on. `/wiring` turns
+  this off.
+- **Deck mesh.** Decks with the same key (`/mesh`) find each other on the network, and you can say "ask the
+  garage deck how hot it is". A deck answers others with read-only tools only, unless you turn on trust.
 
 ## Remote: phone and Discord
 Pure standard library, no extra packages. Same agent, same permission questions, now with buttons.
@@ -40,10 +58,9 @@ Pure standard library, no extra packages. Same agent, same permission questions,
 - **Web UI:** `liagent --web` (or `/web`) prints a link like `http://192.168.1.20:8765/?t=…` and a QR code.
   Scan it with a phone on the same Wi-Fi to get a plain monospace chat with a one-line status bar (cpu, temp,
   ram, net). Type `/` for the command menu, use ↑ for history, answer permission questions with `y` / `a` / `n`,
-  and press Esc to stop a reply.
+  and press Esc to stop a reply. The `?t=` part is a secret, so don't share the link.
 - **Remote commands** (web and Discord): `/status` `/models` `/model <name>` `/memory` `/learn` `/undo`
-  `/yolo` `/clear`.
-  The `?t=` part is a secret, so don't share the link.
+  `/yolo` `/reflexes` `/clear`.
 - **Discord bot:** `liagent --discord` (or `/discord`). The first run asks for a bot token
   (discord.com/developers → New Application → Bot → Reset Token) and prints an invite link. Add the bot to your
   server, then DM it the 6-digit pairing code shown on the deck. After that it answers your DMs and your
@@ -51,6 +68,18 @@ Pure standard library, no extra packages. Same agent, same permission questions,
 - **Both, always on:** `liagent --serve` runs both without the terminal chat, and `liagent --service` installs it
   as a systemd user service that starts at boot.
 - Remote users can't type the sudo password. It's only entered on the deck.
+
+## How far away does it work?
+| Way | Range | What you need |
+|---|---|---|
+| Web UI over Wi-Fi | your home network: ~20–50 m indoors, up to ~100 m outside | nothing extra |
+| Discord | anywhere both have internet | the deck online (home Wi-Fi, phone hotspot or a USB LTE modem) |
+| Web UI over [Tailscale](https://tailscale.com) | anywhere both have internet | Tailscale on the deck and the phone (free): `curl -fsSL https://tailscale.com/install.sh \| sh && sudo tailscale up`, then open `http://<deck's 100.x address>:8765/?t=…` |
+| Deck mesh across places | anywhere, over Tailscale | `/mesh` → *Add a deck by address* with the 100.x address (broadcast discovery only works on one network) |
+
+A few km from home, take Discord or Tailscale. The deck needs internet where it is: home Wi-Fi if it stays
+home, or your phone's hotspot if you carry it. Don't open the web UI port on your router: it's plain HTTP.
+Tailscale encrypts the connection for you.
 
 ## Notes
 - Keys live in `~/.config/deck-agent/config.json` (Pi) or `%APPDATA%\deck-agent\config.json` (Windows), never in git.
