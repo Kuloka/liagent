@@ -4,7 +4,7 @@
     python packaging/build_deb.py [out_dir]
 
 The package is architecture-independent: it installs agent.py into /usr/lib/liagent and a `liagent` command,
-and lets apt pull python3-rich and python3-prompt-toolkit. No API key is ever included.
+and needs nothing but python3: liagent uses the standard library only. No API key is ever included.
 """
 import lzma
 import hashlib
@@ -23,7 +23,7 @@ CONTROL = """Package: liagent
 Version: {version}
 Architecture: all
 Maintainer: Kuloka <282323404+Kuloka@users.noreply.github.com>
-Depends: python3 (>= 3.8), python3-rich (>= 10), python3-prompt-toolkit (>= 3)
+Depends: python3 (>= 3.8)
 Recommends: alsa-utils, espeak-ng, wireless-tools, python3-gpiozero
 Suggests: python3-lgpio, python3-psutil
 Section: utils

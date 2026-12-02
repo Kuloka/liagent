@@ -3,7 +3,7 @@
 # liagent
 
 Terminal AI agent for Raspberry Pi cyberdecks. Runs on **every Pi** (Zero … 5, 32/64-bit) with Raspberry Pi OS, Kali or any Debian: one Python file,
-two pure-Python dependencies, ~23 MB installed, ~40 MB RAM. Also runs on Windows for testing.
+**zero dependencies** (standard library only), ~250 KB installed, ~30 MB RAM. Also runs on Windows for testing.
 
 **Does:** shell commands (each one behind a yes / always / no menu) · files with diffs and `/undo` · system
 status · opens apps, files and URLs · GPIO · Wi-Fi · voice in and out · remembers facts about your deck ·
@@ -19,7 +19,7 @@ OpenAI, DeepSeek, a custom URL, or Ollama offline.
   sudo apt install ./liagent_all.deb && liagent --key && liagent
   ```
   Details, Kali notes and troubleshooting: **[PI.md](PI.md)**
-- **Anywhere with Node.js and Python 3.8+:** `npx liagent` (the first run puts its two Python libraries in a private venv)
+- **Anywhere with Node.js and Python 3.8+:** `npx liagent`
 - **Windows:** `powershell -ExecutionPolicy Bypass -File install.ps1`, then in a new terminal `liagent --key`, `liagent`
 
 ## Commands

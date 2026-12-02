@@ -11,8 +11,8 @@ fi
 echo ">> system packages for $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-this system}")"
 sudo apt-get update
 # Only ask apt for packages this distro actually has (Kali has no python3-lgpio, etc.).
-# rich/prompt-toolkit from apt save a pip download; alsa-utils + espeak-ng = voice without heavy libraries.
-WANT="python3-venv python3-gpiozero python3-lgpio python3-rich python3-prompt-toolkit wireless-tools alsa-utils espeak-ng"
+# liagent itself is standard-library only; these are for GPIO, Wi-Fi and voice.
+WANT="python3-venv python3-gpiozero python3-lgpio wireless-tools alsa-utils espeak-ng"
 HAVE=""
 for p in $WANT; do apt-cache show "$p" >/dev/null 2>&1 && HAVE="$HAVE $p"; done
 # shellcheck disable=SC2086

@@ -41,7 +41,6 @@ Remove with `sudo apt remove liagent`.
 | `/wifi`: nmcli not found | older Pi OS: `sudo raspi-config` → System Options → Wireless LAN |
 | No temperature in `/status` on Kali | normal if `vcgencmd` is missing; `/hud` reads it from the kernel |
 | Slow on a Zero | `/fx` turns animations off |
-| `apt` can't satisfy `python3-rich` (old Bullseye) | use the manual install below |
 
 ## Start on boot (deck screen only)
 ```bash

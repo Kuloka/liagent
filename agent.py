@@ -42,21 +42,6 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 
-from prompt_toolkit import PromptSession
-from prompt_toolkit.application import Application, run_in_terminal
-from prompt_toolkit.completion import Completer, Completion
-from prompt_toolkit.history import FileHistory
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout import Layout, Window
-from prompt_toolkit.layout.controls import FormattedTextControl
-from prompt_toolkit.styles import DynamicStyle, Style
-from rich import box
-from rich.console import Console
-from rich.live import Live
-from rich.markdown import Markdown
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
 
 NAME = "liagent"
 VERSION = "0.8"
@@ -104,6 +89,1016 @@ MAX_HISTORY = 40           # messages kept in context (Groq free tier has small 
 MAX_TOOL_OUTPUT = 6000     # chars of tool output sent back to the model
 SHELL_TIMEOUT = 90         # seconds
 
+# ───────────────────────────── terminal UI (no dependencies) ─────────────────────────────
+# A small subset of the rich + prompt_toolkit APIs this file uses, on plain ANSI escapes: styled text and
+# [markup], grids, panels, markdown, live redraw, raw keys, pickers and a line editor with history, slash
+# completion and a bottom toolbar. Linux/macOS through termios, Windows through msvcrt + VT mode.
+
+_OUT = threading.RLock()
+
+
+def _enable_vt():
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        for h in (-11, -12):
+            handle, mode = k.GetStdHandle(h), ctypes.c_uint32()
+            if k.GetConsoleMode(handle, ctypes.byref(mode)):
+                k.SetConsoleMode(handle, mode.value | 4)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except Exception:
+        pass
+
+
+_enable_vt()
+
+
+def _color_mode():
+    if os.environ.get("NO_COLOR") or not sys.stdout.isatty():
+        return 0
+    term, ct = os.environ.get("TERM", ""), os.environ.get("COLORTERM", "")
+    if ct in ("truecolor", "24bit") or IS_WIN or os.environ.get("WT_SESSION") or \
+            os.environ.get("TERM_PROGRAM") in ("vscode", "iTerm.app", "WezTerm", "ghostty"):
+        return 3
+    if "256" in term or "kitty" in term or "alacritty" in term or "foot" in term:
+        return 2
+    return 1  # TERM=linux and other basic consoles: 8 colors
+
+
+COLOR_MODE = _color_mode()
+_BASIC = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"]
+_BASIC_RGB = [(0, 0, 0), (205, 49, 49), (13, 188, 121), (229, 229, 16), (36, 114, 200), (188, 63, 188),
+              (17, 168, 205), (229, 229, 229)]
+_ATTRS = {"bold": "1", "dim": "2", "italic": "3", "underline": "4", "blink": "5", "reverse": "7", "strike": "9"}
+
+
+def _rgb(tok):
+    if tok.startswith("#") and len(tok) == 7:
+        return tuple(int(tok[i:i + 2], 16) for i in (1, 3, 5))
+    m = re.match(r"gr[ae]y(\d+)$", tok)
+    if m:
+        v = round(int(m.group(1)) * 2.55)
+        return v, v, v
+    return None
+
+
+def _color(tok, bg):
+    base = 40 if bg else 30
+    name = tok.replace("bright_", "")
+    if name in _BASIC:
+        return str(base + _BASIC.index(name) + (60 if tok.startswith("bright_") else 0))
+    rgb = _rgb(tok)
+    if rgb is None or COLOR_MODE == 0:
+        return None
+    r, g, b = rgb
+    if COLOR_MODE == 3:
+        return f"{base + 8};2;{r};{g};{b}"
+    if COLOR_MODE == 2:
+        if abs(r - g) < 10 and abs(g - b) < 10:
+            idx = 16 if r < 8 else 231 if r > 248 else 232 + min(23, (r - 8) // 10)
+        else:
+            idx = 16 + 36 * round(r / 255 * 5) + 6 * round(g / 255 * 5) + round(b / 255 * 5)
+        return f"{base + 8};5;{idx}"
+    i = min(range(8), key=lambda k: sum((a - c) ** 2 for a, c in zip(rgb, _BASIC_RGB[k])))
+    return str(base + i + (60 if sum(rgb) > 500 and i else 0))
+
+
+_SGR = {}
+
+
+def sgr(style):
+    """'bold #ff6a1a on grey11' → an ANSI escape ('' when colors are off)."""
+    if not style or COLOR_MODE == 0:
+        return ""
+    if style in _SGR:
+        return _SGR[style]
+    codes, bg = [], False
+    for tok in style.split():
+        if tok == "on":
+            bg = True
+        elif tok in _ATTRS:
+            codes.append(_ATTRS[tok])
+        else:
+            c = _color(tok, bg)
+            if c:
+                codes.append(c)
+            bg = False
+    _SGR[style] = f"\x1b[{';'.join(codes)}m" if codes else ""
+    return _SGR[style]
+
+
+def _is_style(tag):
+    toks = tag.split()
+    return bool(toks) and all(t in _ATTRS or t == "on" or _rgb(t) or t.replace("bright_", "") in _BASIC
+                              for t in toks)
+
+
+def cell_width(s):
+    w = 0
+    for ch in s:
+        o = ord(ch)
+        if o < 32 or 0x300 <= o < 0x370 or o in (0x200b, 0x200d, 0xfe0e, 0xfe0f):
+            continue
+        w += 2 if 0x1F300 <= o <= 0x1FAFF or unicodedata.east_asian_width(ch) in "WF" else 1
+    return w
+
+
+class Text:
+    def __init__(self, text="", style="", no_wrap=False, overflow=None, end="\n", justify=None):
+        self.spans = [(str(text), style or "")] if text else []
+        self.style, self.no_wrap = style or "", no_wrap
+
+    @property
+    def plain(self):
+        return "".join(t for t, _ in self.spans)
+
+    def __str__(self):
+        return self.plain
+
+    def __len__(self):
+        return len(self.plain)
+
+    def append(self, text, style=None):
+        if isinstance(text, Text):
+            self.spans += text.spans
+        elif text:
+            self.spans.append((str(text), style or ""))
+        return self
+
+    def copy(self):
+        t = Text(style=self.style, no_wrap=self.no_wrap)
+        t.spans = list(self.spans)
+        return t
+
+    def __add__(self, other):
+        t = self.copy()
+        return t.append(other if isinstance(other, Text) else Text(str(other)))
+
+    def __radd__(self, other):
+        return Text(str(other)) + self
+
+    def join(self, items):
+        t = Text()
+        for i, x in enumerate(items):
+            if i:
+                t.append(self)
+            t.append(x if isinstance(x, Text) else Text(str(x)))
+        return t
+
+    @classmethod
+    def assemble(cls, *parts):
+        t = cls()
+        for p in parts:
+            if isinstance(p, tuple):
+                t.append(p[0], p[1] if len(p) > 1 else None)
+            else:
+                t.append(p)
+        return t
+
+    @classmethod
+    def from_markup(cls, s):
+        t, stack, pos = cls(), [], 0
+        for m in re.finditer(r"(?<!\\)\[(/?)([\w#. ]*)\]", s):
+            close, tag = m.group(1), m.group(2)
+            if not close and not _is_style(tag):
+                continue
+            t.append(s[pos:m.start()].replace("\\[", "["), " ".join(stack))
+            if close:
+                if stack:
+                    stack.pop()
+            else:
+                stack.append(tag)
+            pos = m.end()
+        return t.append(s[pos:].replace("\\[", "["), " ".join(stack))
+
+    def with_base(self, base):
+        if not base:
+            return self
+        t = Text(no_wrap=self.no_wrap)
+        t.spans = [(x, f"{base} {s}".strip()) for x, s in self.spans]
+        return t
+
+    def lines(self, width, wrap=True):
+        """Wrapped lines as lists of (text, style) spans."""
+        out, cur, cw = [], [], 0
+        words = []
+        for txt, st in self.spans:  # split into (chunk, style) where chunk is a word, a space run or a newline
+            for piece in re.findall(r"\n|[^\S\n]+|[^\s]+", txt):
+                words.append((piece, st))
+        for piece, st in words:
+            if piece == "\n":
+                out.append(cur)
+                cur, cw = [], 0
+                continue
+            w = cell_width(piece)
+            if wrap and cw + w > width and cw > 0:
+                if piece.isspace():
+                    continue
+                out.append(cur)
+                cur, cw = [], 0
+            if wrap and w > width:  # one long word: split by characters
+                for ch in piece:
+                    if cw + cell_width(ch) > width:
+                        out.append(cur)
+                        cur, cw = [], 0
+                    cur.append((ch, st))
+                    cw += cell_width(ch)
+                continue
+            if not wrap and cw + w > width:
+                piece = "".join(_take_cells(piece, width - cw))
+                w = cell_width(piece)
+            if piece:
+                cur.append((piece, st))
+                cw += w
+        out.append(cur)
+        return out
+
+
+def _take_cells(s, n):
+    out, w = [], 0
+    for ch in s:
+        if w + cell_width(ch) > n:
+            break
+        out.append(ch)
+        w += cell_width(ch)
+    return out
+
+
+def _ansi(spans):
+    out = []
+    for txt, st in spans:
+        code = sgr(st)
+        out.append(f"{code}{txt}\x1b[0m" if code else txt)
+    return "".join(out)
+
+
+def _spans_width(spans):
+    return sum(cell_width(t) for t, _ in spans)
+
+
+def render_lines(obj, width):
+    """Any renderable → list of span-lists, each at most `width` cells."""
+    if isinstance(obj, str):
+        obj = Text.from_markup(obj)
+    if isinstance(obj, Text):
+        return obj.lines(width, wrap=not obj.no_wrap)
+    if hasattr(obj, "render_lines"):
+        return obj.render_lines(width)
+    if hasattr(obj, "__rich__"):
+        return render_lines(obj.__rich__(), width)
+    return Text(str(obj)).lines(width)
+
+
+def measure(obj):
+    if isinstance(obj, str):
+        obj = Text.from_markup(obj)
+    if isinstance(obj, Text):
+        return max((cell_width(line) for line in obj.plain.split("\n")), default=0)
+    if hasattr(obj, "measure"):
+        return obj.measure()
+    if hasattr(obj, "__rich__"):
+        return measure(obj.__rich__())
+    return cell_width(str(obj))
+
+
+class box:
+    ROUNDED = "╭╮╰╯─│"
+
+
+class Table:
+    def __init__(self, padding=(0, 1), **kw):
+        self.pad = padding[1] if isinstance(padding, tuple) else padding
+        self.cols, self.rows = [], []
+
+    @classmethod
+    def grid(cls, padding=0, **kw):
+        return cls(padding=padding)
+
+    def add_column(self, style=None, no_wrap=False, width=None, max_width=None, overflow=None, **kw):
+        self.cols.append({"style": style or "", "no_wrap": no_wrap, "width": width, "max": max_width})
+
+    def add_row(self, *cells):
+        while len(self.cols) < len(cells):
+            self.add_column()
+        row = []
+        for c, col in zip(cells, self.cols):
+            if isinstance(c, str):
+                c = Text.from_markup(c)
+            if isinstance(c, Text):
+                c = c.with_base(col["style"])
+            row.append(c)
+        self.rows.append(row)
+
+    def _widths(self, width):
+        ws = []
+        for i, col in enumerate(self.cols):
+            w = col["width"] or max((measure(r[i]) for r in self.rows if i < len(r)), default=0)
+            ws.append(min(w, col["max"]) if col["max"] else w)
+        over = sum(ws) + self.pad * (len(ws) - 1) - width
+        for i in reversed(range(len(ws))):  # shrink from the last (usually the wrapping) column
+            if over <= 0:
+                break
+            if self.cols[i]["no_wrap"] and i != len(ws) - 1:
+                continue
+            cut = min(over, max(0, ws[i] - 4))
+            ws[i] -= cut
+            over -= cut
+        return ws
+
+    def measure(self):
+        return sum(self._widths(10 ** 6)) + self.pad * max(0, len(self.cols) - 1)
+
+    def render_lines(self, width):
+        ws, out = self._widths(width), []
+        for row in self.rows:
+            cells = [render_lines(c, ws[i]) if ws[i] > 0 else [[]] for i, c in enumerate(row)]
+            for k in range(max(len(c) for c in cells)):
+                line = []
+                for i, c in enumerate(cells):
+                    spans = c[k] if k < len(c) else []
+                    line += spans
+                    if i < len(cells) - 1:
+                        line.append((" " * (ws[i] - _spans_width(spans) + self.pad), ""))
+                out.append(line)
+        return out
+
+
+class Panel:
+    def __init__(self, renderable, title=None, subtitle=None, border_style="", box=None, padding=(0, 1),
+                 expand=True, title_align="center", subtitle_align="center", **kw):
+        self.r, self.title, self.subtitle, self.border = renderable, title, subtitle, border_style or ""
+        self.pv, self.ph = (padding if isinstance(padding, tuple) else (padding, padding))[:2]
+        self.expand, self.ta, self.sa = expand, title_align, subtitle_align
+
+    def measure(self):
+        return measure(self.r) + 2 + 2 * self.ph
+
+    def _edge(self, left, right, label, align, inner):
+        b = self.border
+        if label is None:
+            return [(left + "─" * inner + right, b)]
+        lab = (label if isinstance(label, Text) else Text.from_markup(str(label)))
+        lw = cell_width(lab.plain) + 2
+        if lw > inner - 2:
+            return [(left + "─" * inner + right, b)]
+        before = 1 if align == "left" else inner - lw - 1 if align == "right" else (inner - lw) // 2
+        return [(left + "─" * before + " ", b)] + lab.spans + [(" " + "─" * (inner - lw - before) + right, b)]
+
+    def render_lines(self, width):
+        inner = (width - 2) if self.expand else min(width - 2, self.measure() - 2)
+        body_w = max(1, inner - 2 * self.ph)
+        body = [[]] * self.pv + render_lines(self.r, body_w) + [[]] * self.pv
+        out = [self._edge("╭", "╮", self.title, self.ta, inner)]
+        for spans in body:
+            out.append([("│", self.border), (" " * self.ph, "")] + spans +
+                       [(" " * (body_w - _spans_width(spans) + self.ph), ""), ("│", self.border)])
+        out.append(self._edge("╰", "╯", self.subtitle, self.sa, inner))
+        return out
+
+
+class Markdown:
+    """Headings, bullets, numbered lists, code blocks, **bold**, *italic*, `code`, [links](url)."""
+
+    def __init__(self, text, **kw):
+        self.text = text
+
+    def measure(self):
+        return 10 ** 6
+
+    @staticmethod
+    def inline(s, base=""):
+        t, pos = Text(), 0
+        for m in re.finditer(r"`([^`]+)`|\*\*(.+?)\*\*|(?<![\w*])\*([^*\n]+)\*(?!\w)|\[([^\]]+)\]\((\S+?)\)", s):
+            t.append(s[pos:m.start()], base)
+            if m.group(1) is not None:
+                t.append(m.group(1), f"{base} bold {ACCENT2}".strip())
+            elif m.group(2) is not None:
+                t.append(Markdown.inline(m.group(2), f"{base} bold".strip()))
+            elif m.group(3) is not None:
+                t.append(m.group(3), f"{base} italic".strip())
+            else:
+                t.append(m.group(4), f"{base} underline".strip())
+                t.append(f" ({m.group(5)})", FAINT)
+            pos = m.end()
+        return t.append(s[pos:], base)
+
+    def render_lines(self, width):
+        out, code, para = [], None, []
+
+        def flush():
+            if para:
+                out.extend(Markdown.inline(" ".join(para), "grey85").lines(width))
+                para.clear()
+
+        for raw in self.text.split("\n"):
+            if raw.strip().startswith("```"):
+                flush()
+                if code is None:
+                    code = []
+                else:
+                    for line in code or [""]:
+                        out.extend(Text("  " + line, style="#d7d7d7 on grey15").lines(width))
+                    code = None
+                continue
+            if code is not None:
+                code.append(raw)
+                continue
+            m = re.match(r"^(\s*)([-*•+]|\d+[.)])\s+(.*)", raw)
+            h = re.match(r"^(#{1,6})\s+(.*)", raw)
+            if h:
+                flush()
+                out.extend(Markdown.inline(h.group(2), f"bold {ACCENT2}").lines(width))
+            elif m:
+                flush()
+                indent = len(m.group(1)) // 2 * 2
+                bullet = "•" if not m.group(2)[0].isdigit() else m.group(2)
+                pre = " " * indent + bullet + " "
+                body = Markdown.inline(m.group(3), "grey85").lines(max(8, width - len(pre)))
+                for k, spans in enumerate(body):
+                    out.append([(pre if k == 0 else " " * len(pre), ACCENT if k == 0 else "")] + spans)
+            elif re.match(r"^\s*(---+|\*\*\*+)\s*$", raw):
+                flush()
+                out.append([("─" * min(width, 40), FAINT)])
+            elif not raw.strip():
+                flush()
+                if out and out[-1]:
+                    out.append([])
+            elif raw.lstrip().startswith("|") or raw.startswith("    "):
+                flush()
+                out.extend(Text(raw, style="grey85", no_wrap=True).lines(width, wrap=False))
+            elif raw.startswith(">"):
+                flush()
+                for spans in Markdown.inline(raw.lstrip("> "), "italic grey70").lines(width - 2):
+                    out.append([("▌ ", FAINT)] + spans)
+            else:
+                para.append(raw.strip())
+        if code is not None:
+            for line in code:
+                out.extend(Text("  " + line, style="#d7d7d7 on grey15").lines(width))
+        flush()
+        while out and not out[-1]:
+            out.pop()
+        return out or [[]]
+
+
+class _Size:
+    def __init__(self, w, h):
+        self.width = self.columns = w
+        self.height = self.lines = h
+
+
+class Console:
+    def __init__(self, **kw):
+        self.live = None
+
+    @property
+    def is_terminal(self):
+        return sys.stdout.isatty()
+
+    @property
+    def size(self):
+        s = shutil.get_terminal_size((80, 24))
+        return _Size(s.columns, s.lines)
+
+    @property
+    def width(self):
+        return self.size.columns
+
+    @staticmethod
+    def write(s):
+        with _OUT:
+            try:
+                sys.stdout.write(s)
+                sys.stdout.flush()
+            except (OSError, ValueError):
+                pass
+
+    def print(self, *objs, markup=True, style=None, end="\n", soft_wrap=False, no_wrap=False, crop=True,
+              highlight=None, **kw):
+        parts = []
+        for o in objs:
+            if isinstance(o, str):
+                o = Text.from_markup(o) if markup else Text(o)
+            parts.append(o)
+        if len(parts) > 1 and all(isinstance(p, Text) for p in parts):
+            parts = [Text(" ").join(parts)]
+        width = 10 ** 6 if soft_wrap or no_wrap else max(10, self.width - (1 if IS_WIN else 0))
+        lines = []
+        for p in parts:
+            if style and isinstance(p, Text):
+                p = p.with_base(style)
+            lines += render_lines(p, width)
+        text = "\n".join(_ansi(spans) for spans in lines) if parts else ""
+        with _OUT:
+            live = self.live
+            if live:
+                live.clear()
+            self.write(text + end)
+            if live:
+                live.refresh()
+
+    def clear(self):
+        self.write("\x1b[2J\x1b[H")
+
+
+class Live:
+    """Redraws a renderable in place (spinners, menus) or full screen (HUD, rain)."""
+
+    def __init__(self, renderable=None, console=None, refresh_per_second=10, transient=False, auto_refresh=True,
+                 screen=False, **kw):
+        self.r, self.rps, self.transient, self.auto, self.screen = renderable, refresh_per_second, transient, \
+            auto_refresh, screen
+        self.drawn, self.stop = 0, threading.Event()
+        self.off = not sys.stdout.isatty()  # piped / systemd: no animations, like rich
+
+    def __enter__(self):
+        if self.off:
+            return self
+        console.write(("\x1b[?1049h\x1b[H" if self.screen else "") + "\x1b[?25l")
+        console.live = None if self.screen else self
+        if self.r is not None:
+            self.refresh()
+        if self.auto and self.r is not None:
+            threading.Thread(target=self._loop, daemon=True).start()
+        return self
+
+    def _loop(self):
+        while not self.stop.wait(1 / max(1, self.rps)):
+            self.refresh()
+
+    def update(self, renderable, refresh=False):
+        self.r = renderable
+        if refresh:
+            self.refresh()
+
+    def clear(self):
+        with _OUT:
+            if self.drawn:
+                console.write("\r\x1b[2K" + "\x1b[1A\x1b[2K" * (self.drawn - 1))
+                self.drawn = 0
+
+    def refresh(self):
+        if self.r is None or self.off:
+            return
+        size = console.size
+        with _OUT:
+            lines = render_lines(self.r, max(10, size.columns - 1))
+            if self.screen:
+                lines = lines[:size.lines - 1]
+                console.write("\x1b[H" + "".join(f"{_ansi(s)}\x1b[K\n" for s in lines) + "\x1b[J")
+                return
+            self.clear()
+            console.write("\n".join(_ansi(s) for s in lines))
+            self.drawn = len(lines)
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        if self.off:
+            return
+        with _OUT:
+            if self.screen:
+                console.write("\x1b[?1049l")
+            elif self.transient:
+                self.clear()
+            elif self.drawn:
+                console.write("\n")
+            console.live = None
+            console.write("\x1b[?25h")
+
+
+# ── keys ──
+
+_WIN_KEYS = {"H": "up", "P": "down", "K": "left", "M": "right", "G": "home", "O": "end", "S": "delete",
+             "I": "pageup", "Q": "pagedown", "<": "f2", "R": "insert"}
+_SEQ = {"[A": "up", "[B": "down", "[C": "right", "[D": "left", "[H": "home", "[F": "end", "OH": "home",
+        "OF": "end", "[1~": "home", "[7~": "home", "[4~": "end", "[8~": "end", "[3~": "delete", "[5~": "pageup",
+        "[6~": "pagedown", "OQ": "f2", "[12~": "f2", "[Z": "s-tab", "[2~": "insert"}
+_CTRL = {"\r": "enter", "\n": "enter", "\x7f": "backspace", "\x08": "backspace", "\t": "tab", "\x03": "c-c",
+         "\x04": "c-d", "\x00": "c-space", "\x01": "home", "\x05": "end", "\x15": "c-u", "\x17": "c-w",
+         "\x0c": "c-l", "\x1b": "escape", "\x0b": "c-k"}
+
+
+class Keys:
+    """Raw keyboard input as names: 'up', 'enter', 'c-c', 'f2' … or the typed character."""
+
+    def __enter__(self):
+        self.old = None
+        if not IS_WIN and sys.stdin.isatty():
+            import termios
+            self.fd = sys.stdin.fileno()
+            self.old = termios.tcgetattr(self.fd)
+            new = termios.tcgetattr(self.fd)
+            new[0] &= ~(termios.IXON | termios.ICRNL)
+            new[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN)
+            new[6][termios.VMIN], new[6][termios.VTIME] = 1, 0
+            termios.tcsetattr(self.fd, termios.TCSANOW, new)
+        return self
+
+    def __exit__(self, *exc):
+        if self.old is not None:
+            import termios
+            termios.tcsetattr(self.fd, termios.TCSADRAIN, self.old)
+
+    def get(self, timeout=None):
+        try:
+            return self._win(timeout) if IS_WIN else self._unix(timeout)
+        except KeyboardInterrupt:
+            return "c-c"
+
+    @staticmethod
+    def _win(timeout):
+        import msvcrt
+        end = None if timeout is None else time.monotonic() + timeout
+        while not msvcrt.kbhit():
+            if end is not None and time.monotonic() >= end:
+                return None
+            time.sleep(0.015)
+        ch = msvcrt.getwch()
+        if ch in ("\x00", "\xe0"):
+            return _WIN_KEYS.get(msvcrt.getwch())
+        return _CTRL.get(ch, ch)
+
+    def _unix(self, timeout):
+        import select
+        fd = sys.stdin.fileno()
+        if not select.select([fd], [], [], timeout)[0]:
+            return None
+        b = os.read(fd, 1)
+        if b == b"\x1b":
+            if not select.select([fd], [], [], 0.03)[0]:
+                return "escape"
+            seq = ""
+            while len(seq) < 8 and select.select([fd], [], [], 0.03)[0]:
+                seq += os.read(fd, 1).decode(errors="replace")
+                if len(seq) >= 2 and "@" <= seq[-1] <= "~" and seq[-1] not in "[;0123456789":
+                    break
+            return _SEQ.get(seq)
+        n = 1 if b[0] < 0x80 else 2 if b[0] >> 5 == 6 else 3 if b[0] >> 4 == 14 else 4
+        while len(b) < n:
+            b += os.read(fd, 1)
+        ch = b.decode(errors="replace")
+        return _CTRL.get(ch, ch)
+
+
+# ── prompt_toolkit-shaped pieces: styles, key bindings, small apps, the prompt ──
+
+class Style(dict):
+    @classmethod
+    def from_dict(cls, d):
+        return cls(d)
+
+
+class DynamicStyle:
+    def __init__(self, fn):
+        self.fn = fn
+
+
+def _frag_style(cls):
+    styles = STYLE.fn() if isinstance(STYLE, DynamicStyle) else {}
+    out = []
+    for part in cls.split():
+        if part.startswith("class:"):
+            for name in part[6:].split(","):
+                out.append(styles.get(name, ""))
+        else:
+            out.append(part)
+    s = " ".join(out).replace("fg:", "").replace("bg:", "on ").replace("noreverse", "")
+    return " ".join(s.split())
+
+
+def fragments(frags):
+    t = Text()
+    for f in frags:
+        t.append(f[1], _frag_style(f[0]) if f[0] else "")
+    return t
+
+
+class KeyBindings:
+    def __init__(self):
+        self.map = {}
+
+    def add(self, *keys, eager=False, **kw):
+        def deco(fn):
+            for k in keys:
+                self.map[k] = fn
+            return fn
+        return deco
+
+
+class FormattedTextControl:
+    def __init__(self, fn, **kw):
+        self.fn = fn
+
+
+class Window:
+    def __init__(self, content, **kw):
+        self.content = content
+
+
+class Layout:
+    def __init__(self, window, **kw):
+        self.window = window
+
+
+class _Buffer:
+    def __init__(self):
+        self.text = ""
+
+
+class _Event:
+    def __init__(self, app, data):
+        self.app, self.data, self.current_buffer = app, data, getattr(app, "current_buffer", _Buffer())
+
+
+class Application:
+    def __init__(self, layout, key_bindings=None, refresh_interval=None, **kw):
+        self.render = layout.window.content.fn
+        self.kb, self.interval = key_bindings or KeyBindings(), refresh_interval
+        self.done, self.result = False, None
+
+    def exit(self, result=None):
+        self.done, self.result = True, result
+
+    def run(self):
+        if not sys.stdin.isatty():
+            return None
+        with Keys() as keys, Live(transient=True, auto_refresh=False) as live:
+            while not self.done:
+                live.update(fragments(self.render()), refresh=True)
+                k = keys.get(self.interval)
+                if k is None:
+                    continue
+                fn = self.kb.map.get(k) or (self.kb.map.get("<any>") if len(k) == 1 else None)
+                if fn:
+                    fn(_Event(self, k))
+                elif k == "c-c":
+                    raise KeyboardInterrupt
+        return self.result
+
+
+class Completer:
+    def get_completions(self, document, event):
+        return []
+
+
+class Completion:
+    def __init__(self, text, start_position=0, display_meta=None, **kw):
+        self.text, self.start, self.meta = text, start_position, display_meta or ""
+
+
+class _Doc:
+    def __init__(self, text):
+        self.text = self.text_before_cursor = text
+
+
+class FileHistory:
+    """Same file format as prompt_toolkit's, so the old history keeps working."""
+
+    def __init__(self, path):
+        self.path, self.items = path, []
+        try:
+            entry = []
+            for line in Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("+"):
+                    entry.append(line[1:])
+                elif entry:
+                    self.items.append("\n".join(entry))
+                    entry = []
+            if entry:
+                self.items.append("\n".join(entry))
+        except OSError:
+            pass
+        self.items = self.items[-1000:]
+
+    def append(self, text):
+        if not text or (self.items and self.items[-1] == text):
+            return
+        self.items.append(text)
+        try:
+            with open(self.path, "a", encoding="utf-8") as f:
+                f.write(f"\n# {datetime.now()}\n" + "".join(f"+{x}\n" for x in text.split("\n")))
+        except OSError:
+            pass
+
+
+class _Loop:
+    def __init__(self, prompt):
+        self.prompt = prompt
+
+    def call_soon_threadsafe(self, fn):
+        self.prompt.calls.append(fn)
+
+
+class _PromptApp:
+    def __init__(self, prompt):
+        self.is_running, self.loop, self.current_buffer = False, _Loop(prompt), _Buffer()
+        self.prompt = prompt
+
+    def exit(self, result=None):
+        self.prompt.forced = result
+
+
+_EDITOR = {"active": None}
+
+
+def run_in_terminal(fn):
+    """Print something above the prompt that is being edited, then redraw it."""
+    ed = _EDITOR["active"]
+    if ed is None:
+        return fn()
+    ed.clear()
+    fn()
+    ed.draw()
+
+
+class PromptSession:
+    """A line editor: history (↑↓), slash-command completion menu (tab), a bottom toolbar, hotkeys."""
+
+    def __init__(self, history=None, completer=None, complete_while_typing=False, style=None, bottom_toolbar=None,
+                 key_bindings=None, **kw):
+        self.history, self.completer, self.live_complete = history, completer, complete_while_typing
+        self.toolbar, self.kb = bottom_toolbar, key_bindings or KeyBindings()
+        self.app, self.calls, self.forced = _PromptApp(self), deque(), None
+
+    def prompt(self, message, default="", is_password=False):
+        if not sys.stdin.isatty():
+            line = sys.stdin.readline()
+            if not line:
+                raise EOFError
+            return line.rstrip("\n")
+        self.msg = fragments(message if isinstance(message, list) else [("", message)])
+        self.buf, self.pos, self.pw = list(default), len(default), is_password
+        self.hist, self.hpos, self.saved = (self.history.items if self.history else []), None, ""
+        self.menu, self.sel, self.below = [], -1, 0
+        self.app.current_buffer.text, self.forced, self.app.is_running = default, None, True
+        _EDITOR["active"] = self
+        try:
+            with Keys() as keys:
+                self.update_menu()
+                self.draw()
+                while True:
+                    while self.calls:
+                        self.calls.popleft()()
+                    if self.forced is not None:
+                        self.finish()
+                        return self.forced
+                    k = keys.get(0.1)
+                    if k is None:
+                        continue
+                    res = self.key(k)
+                    if res is not None:
+                        return res
+                    self.app.current_buffer.text = "".join(self.buf)
+                    self.draw()
+        finally:
+            _EDITOR["active"], self.app.is_running = None, False
+
+    def text(self):
+        return "".join(self.buf)
+
+    def finish(self):
+        self.clear()
+        shown = "*" * len(self.buf) if self.pw else self.text()
+        console.write(_ansi(self.msg.spans) + shown + "\n")
+
+    def key(self, k):
+        if k in self.kb.map:
+            self.kb.map[k](_Event(self.app, k))
+            if self.forced is not None:
+                self.finish()
+                return self.forced
+            return None
+        if k == "enter":
+            if self.menu and self.sel >= 0:  # like prompt_toolkit: enter takes the highlighted completion
+                self.accept_completion()
+                return None
+            text = self.text()
+            self.finish()
+            if self.history and text.strip() and not self.pw:
+                self.history.append(text)
+            return text
+        if k == "c-c":
+            self.finish()
+            raise KeyboardInterrupt
+        if k == "c-d":
+            if not self.buf:
+                self.finish()
+                raise EOFError
+            if self.pos < len(self.buf):
+                del self.buf[self.pos]
+        elif k == "tab" and self.menu:
+            self.sel = max(self.sel, 0)
+            self.accept_completion()
+        elif k in ("up", "down") and self.menu and self.live_menu_open():
+            self.sel = (self.sel + (1 if k == "down" else -1)) % len(self.menu)
+            return None
+        elif k == "up" and self.hist:
+            if self.hpos is None:
+                self.hpos, self.saved = len(self.hist), self.text()
+            if self.hpos > 0:
+                self.hpos -= 1
+                self.set_text(self.hist[self.hpos])
+            self.menu = []
+            return None
+        elif k == "down" and self.hpos is not None:
+            self.hpos += 1
+            self.set_text(self.saved if self.hpos >= len(self.hist) else self.hist[self.hpos])
+            if self.hpos >= len(self.hist):
+                self.hpos = None
+            self.menu = []
+            return None
+        elif k == "left":
+            self.pos = max(0, self.pos - 1)
+        elif k == "right":
+            self.pos = min(len(self.buf), self.pos + 1)
+        elif k == "home":
+            self.pos = 0
+        elif k == "end":
+            self.pos = len(self.buf)
+        elif k == "backspace":
+            if self.pos:
+                self.pos -= 1
+                del self.buf[self.pos]
+        elif k == "delete":
+            if self.pos < len(self.buf):
+                del self.buf[self.pos]
+        elif k == "c-u":
+            del self.buf[:self.pos]
+            self.pos = 0
+        elif k == "c-k":
+            del self.buf[self.pos:]
+        elif k == "c-w":
+            i = self.pos
+            while i and self.buf[i - 1] == " ":
+                i -= 1
+            while i and self.buf[i - 1] != " ":
+                i -= 1
+            del self.buf[i:self.pos]
+            self.pos = i
+        elif k == "escape":
+            self.menu, self.sel = [], -1
+            return None
+        elif len(k) == 1 and (k.isprintable() or k == " "):
+            self.buf.insert(self.pos, k)
+            self.pos += 1
+            self.hpos = None
+        else:
+            return None
+        self.update_menu()
+        return None
+
+    def live_menu_open(self):
+        return self.hpos is None and (self.sel >= 0 or self.text().startswith("/"))
+
+    def set_text(self, s):
+        self.buf, self.pos = list(s), len(s)
+
+    def update_menu(self):
+        self.menu, self.sel = [], -1
+        if self.completer and self.live_complete and not self.pw:
+            self.menu = list(self.completer.get_completions(_Doc(self.text()[:self.pos]), None))[:8]
+
+    def accept_completion(self):
+        c = self.menu[self.sel]
+        before = self.text()[:self.pos]
+        new = before[:len(before) + c.start] + c.text
+        self.set_text(new + self.text()[self.pos:])
+        self.pos = len(new)
+        self.menu, self.sel = [], -1
+
+    def clear(self):
+        console.write("\r\x1b[J")
+
+    def draw(self):
+        cols = max(20, console.width - 1)
+        shown = "*" * len(self.buf) if self.pw else self.text()
+        pw = cell_width(self.msg.plain)
+        avail = max(5, cols - pw - 1)
+        start = 0
+        while cell_width(shown[start:self.pos]) > avail - 1:
+            start += 1
+        visible = "".join(_take_cells(shown[start:], avail))
+        below = []
+        for i, c in enumerate(self.menu):
+            on = i == self.sel
+            below.append(fragments([("class:completion-menu.completion" + (".current" if on else ""),
+                                     f" {c.text:<12} "),
+                                    ("class:completion-menu.meta.completion" + (".current" if on else ""),
+                                     f" {c.meta[:max(0, cols - 16)]} ")]))
+        if self.toolbar:
+            tb = self.toolbar()
+            below.append(fragments(tb if isinstance(tb, list) else [("", str(tb))]))
+        out = "\r\x1b[J" + _ansi(self.msg.spans) + visible
+        for t in below:
+            out += "\n" + _ansi(t.lines(cols, wrap=False)[0])
+        if below:
+            out += f"\x1b[{len(below)}A"
+        col = pw + cell_width(shown[start:self.pos])
+        out += "\r" + (f"\x1b[{col}C" if col else "")
+        console.write(out)
+
+
 # ── palette ──
 THEMES = {  # accent: prompt/selection · accent2: secondary · glow: spinner/logo end · warn: permission boxes
     "ember":  {"accent": "#ff6a1a", "accent2": "#ffb347", "glow": "#ff2e2e", "warn": "#ffd23f",
@@ -129,7 +1124,7 @@ THEME = "ember"
 
 
 def apply_theme(name):
-    """Recolor everything; prompt_toolkit picks it up live through STYLE (a DynamicStyle)."""
+    """Recolor everything; menus and the prompt pick it up live through STYLE (a DynamicStyle)."""
     global ACCENT, ACCENT2, GLOW, WARN, BORDER, MENU_BG, PT_STYLE, THEME
     THEME = name if name in THEMES else "ember"
     t = THEMES[THEME]
@@ -292,12 +1287,6 @@ def flush_input():
         else:
             import termios
             termios.tcflush(sys.stdin, termios.TCIFLUSH)
-    except Exception:
-        pass
-    try:
-        from prompt_toolkit.application.current import get_app_session
-        from prompt_toolkit.input.typeahead import clear_typeahead
-        clear_typeahead(get_app_session().input)
     except Exception:
         pass
 
@@ -2373,7 +3362,7 @@ RAIN_CHARS = "0123456789ABCDEF<>/\\|{}[]=+*#$%&@:;"
 
 def rain():
     fps = 15 if (os.cpu_count() or 1) > 1 else 6
-    w, h = console.size.width, console.size.height - 1
+    w, h = console.size.width - 1, console.size.height - 1
     heads = [random.randint(-h, h) for _ in range(w)]
     speed = [random.choice((1, 1, 1, 2)) for _ in range(w)]
     trail = [random.randint(5, max(6, h * 2 // 3)) for _ in range(w)]
