@@ -38,7 +38,8 @@ Type `/` for the menu. Ctrl+C stops a reply, Ctrl+D quits.
 Pure standard library, no extra packages. Same agent, same permission questions, now with buttons.
 
 - **Web UI:** `liagent --web` (or `/web`) prints a link like `http://192.168.1.20:8765/?t=…`. Open it on a
-  phone on the same Wi-Fi: chat, live CPU / temp / RAM / net tiles, Yes / Always / No buttons, a stop button.
+  phone on the same Wi-Fi: a plain monospace chat with a one-line status bar (cpu, temp, ram, net). Answer
+  permission questions with `y` / `a` / `n`, and press Esc to stop a reply.
   The `?t=` part is a secret, so don't share the link.
 - **Discord bot:** `liagent --discord` (or `/discord`). The first run asks for a bot token
   (discord.com/developers → New Application → Bot → Reset Token) and prints an invite link. Add the bot to your
