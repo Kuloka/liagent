@@ -25,5 +25,5 @@ if (($userPath -split ";") -notcontains $Dir) {
 
 Write-Host ""
 Write-Host "Done. In a NEW terminal:"
-Write-Host "  liagent --key   (paste Groq key, input is hidden)"
+Write-Host "  liagent --key   (pick a provider, paste its key; input is hidden)"
 Write-Host "  liagent"

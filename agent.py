@@ -44,7 +44,7 @@ from pathlib import Path
 
 
 NAME = "liagent"
-VERSION = "0.9.1-zero"  # the zero-dependency edition; main has the rich + prompt_toolkit one
+VERSION = "0.9.2-zero"  # the zero-dependency edition; main has the rich + prompt_toolkit one
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -1689,6 +1689,35 @@ def prompt_key(cfg, provider):
     save_config(cfg)
     tool_line("key saved", f"{provider} …{key[-4:]}", mark="✓", style="green")
     return True
+
+
+def pick_provider(cfg, name=None):
+    """Choose a provider (a menu, unless named), ask for its key or URL, and make it the active one.
+    Returns the provider name, or None if cancelled."""
+    names = list(PROVIDERS)
+    if name is None:
+        keys = cfg.get("keys", {})
+        cur = cfg.get("provider", "groq")
+        c = choose([f"{n:<13} {PROVIDERS[n]['about']}" + ("   ✓ key" if keys.get(n) else "") for n in names],
+                   title="Provider · free: groq, cerebras, gemini, mistral, coarena · offline: ollama",
+                   start=names.index(cur) if cur in names else 0)
+        if c is None:
+            return None
+        name = names[c]
+    if name == "custom":
+        url = text_input("base URL (e.g. http://host:8000/v1)", default=cfg.get("base_urls", {}).get("custom", ""))
+        if not url:
+            return None
+        cfg.setdefault("base_urls", {})["custom"] = url
+    if PROVIDERS[name]["env_key"] and not prompt_key(cfg, name) and name != "custom":
+        return None
+    if name == "ollama":
+        tool_out("needs Ollama running on this machine: curl -fsSL https://ollama.com/install.sh | sh "
+                 "&& ollama pull qwen2.5:3b")
+    cfg["provider"] = name
+    save_config(cfg)
+    tool_line("provider", f"{name} is active · change any time with /provider", mark="✓", style="green")
+    return name
 
 
 # ───────────────────────────── helpers ─────────────────────────────
@@ -3499,7 +3528,10 @@ class Agent:
         if self.provider not in PROVIDERS:
             self.cfg["provider"] = "groq"
         if not self.api_key() and self.provider != "custom":
-            self.ask_key()
+            if not self.cfg.get("keys") and sys.stdin.isatty():  # first run: pick any provider, not just Groq
+                pick_provider(self.cfg)
+            else:
+                self.ask_key()
         self.client = LLM(self.base_url or "http://localhost", self.api_key() or "none")
 
     def setup_provider(self, name=None):
@@ -6086,7 +6118,7 @@ def main():
     args = sys.argv[1:]
     if args and args[0] in ("-h", "--help"):
         console.print("liagent                 start the chat\n"
-                      "liagent --key [name]    set an API key (default: groq), hidden input\n"
+                      "liagent --key [name]    pick a provider (menu) or name one, and set its key\n"
                       "liagent --web [port]    web UI for your phone (default port 8765)\n"
                       "liagent --discord       Discord bot (first run asks for the token; 'reset' for a new one)\n"
                       "liagent --serve [port]  web UI + Discord + devices (if set up), no chat in the terminal\n"
@@ -6095,8 +6127,10 @@ def main():
         return
     if args and args[0] == "--key":
         cfg = load_config()
-        provider = args[1] if len(args) > 1 and args[1] in PROVIDERS else "groq"
-        prompt_key(cfg, provider)
+        if len(args) > 1 and args[1] not in PROVIDERS:
+            console.print(f"unknown provider '{args[1]}'. Providers: {', '.join(PROVIDERS)}", markup=False)
+            return
+        pick_provider(cfg, args[1] if len(args) > 1 else None)
         return
     if args and args[0] == "--service":
         install_service(args[1:])
