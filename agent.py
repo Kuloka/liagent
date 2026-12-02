@@ -6,8 +6,11 @@ and can run shell commands, read/write files, show system status, open apps
 and drive GPIO pins. Anything that changes the system asks for permission.
 """
 import array
+import base64
 import configparser
 import getpass
+import hmac
+import http.server
 import io
 import json
 import math
@@ -15,15 +18,18 @@ import os
 import platform
 import random
 import re
+import secrets
 import shlex
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import wave
@@ -48,7 +54,7 @@ from rich.table import Table
 from rich.text import Text
 
 NAME = "liagent"
-VERSION = "0.7"
+VERSION = "0.8"
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -176,6 +182,8 @@ COMMANDS = {
     "/fx": "animations on/off",
     "/icons": "language icons: emoji / nerd font / badge",
     "/status": "system status",
+    "/web": "web UI for your phone (same Wi-Fi)",
+    "/discord": "control the deck from Discord",
     "/clear": "new conversation",
     "/yolo": "toggle auto-approve",
     "/key": "change API key",
@@ -207,6 +215,18 @@ def short_path(p):
 
 
 TURN = {"t0": None}  # start of the current turn: the spinner's clock keeps running across phases
+REMOTE = threading.local()  # .hub is set while a turn runs for the web UI / Discord (see the remote section)
+
+
+def emit(kind, **data):
+    """Mirror what the terminal shows to the remote hub, if this thread runs a remote turn."""
+    hub = getattr(REMOTE, "hub", None)
+    if hub:
+        hub.publish(kind, **data)
+
+
+def remote():
+    return getattr(REMOTE, "hub", None) is not None
 
 
 class Thinking:
@@ -220,6 +240,8 @@ class Thinking:
         self.anim0 = time.monotonic()
 
     def set(self, label, detail="", badge=None):
+        if label != self.label or detail != self.detail:
+            emit("busy", label=label, detail=detail)
         self.label, self.detail, self.badge = label, detail, badge
 
     def __rich__(self):
@@ -242,6 +264,7 @@ class Thinking:
         return out + Text(f"  ({int(elapsed)}s · ctrl+c to stop)", style=FAINT)
 
     def __enter__(self):
+        emit("busy", label=self.label, detail=self.detail)
         self.live = Live(self, console=console, refresh_per_second=24 if (os.cpu_count() or 1) > 1 else 6, transient=True)
         self.live.__enter__()
         return self
@@ -490,6 +513,7 @@ def _say_grid(body):
 
 
 def say(text):
+    emit("say", text=text)
     if FX["on"] and console.is_terminal and len(text) < 4000:
         steps = max(1, min(28, len(text) // 6))  # whole reveal stays under ~0.7 s
         with Live(console=console, transient=True, auto_refresh=False) as live:
@@ -499,8 +523,19 @@ def say(text):
     console.print(_say_grid(Markdown(text)))
 
 
+def fail(markup):
+    """An error line: rich markup on the terminal, plain text for the web UI / Discord."""
+    try:
+        plain = Text.from_markup(markup).plain
+    except Exception:
+        plain = re.sub(r"\[/?[^\]]*\]", "", markup)
+    emit("error", text=plain)
+    console.print(markup)
+
+
 def tool_line(name, arg="", mark="◇", style=None):
     style = style or GLOW
+    emit("tool", name=name, arg=str(arg), mark=mark, bad=style in ("red", "#ff6b6b"))
     console.print(Text.assemble((f"{mark} ", style), (name, "bold"), (f"  {arg}" if arg else "", "grey70")))
 
 
@@ -561,6 +596,7 @@ def line_diff(old, new, context=1):
 
 
 def edit_line(verb, path, added, removed):
+    emit("tool", name=verb, arg=f"{short_path(str(path))}  +{added} −{removed}", mark="✎")
     console.print(Text.assemble(("✎︎ ", GLOW), (verb, "bold"), "  ") + lang_badge(path.name) +
                   Text.assemble("  ", (short_path(str(path)), "grey70"), "  ",
                                 (f"+{added}", "bold green"), " ", (f"−{removed}", "bold red")))
@@ -568,6 +604,7 @@ def edit_line(verb, path, added, removed):
 
 def show_diff(diff, max_lines=8):
     shown = [d for d in diff if d != "…"][:max_lines]
+    emit("diff", lines=[d[:300] for d in diff if d != "…"][:60])
     for line in shown:
         style = "green" if line.startswith("+") else "red" if line.startswith("-") else FAINT
         console.print(Text("  │ ", style=FAINT) + Text(line[:150], style=style))
@@ -578,6 +615,7 @@ def show_diff(diff, max_lines=8):
 
 def tool_out(text, max_lines=4, style=DIM):
     lines = text.rstrip().splitlines() or ["(empty)"]
+    emit("out", text=clip(text.rstrip() or "(empty)", 3000), bad=style in ("red", "#ff6b6b"))
     for i, line in enumerate(lines[:max_lines]):
         console.print(Text("  └ " if i == 0 else "    ", style=FAINT) + Text(line[:160], style=style))
     if len(lines) > max_lines:
@@ -616,6 +654,9 @@ def save_config(cfg):
 
 def text_input(label, default="", password=False):
     """One-line input field. Returns the text, or None on ctrl+c / ctrl+d."""
+    if remote():  # nobody at the keyboard; secrets like the sudo password are never asked for remotely
+        emit("error", text=f"'{label}' can only be entered on the deck itself.")
+        return None
     flush_input()
     try:
         return PromptSession(style=STYLE).prompt(
@@ -660,8 +701,8 @@ def read_sys(path):
 
 def run_quiet(cmd):
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
-        return r.stdout.strip() if r.returncode == 0 else None
+        r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", timeout=5)
+        return (r.stdout or "").strip() if r.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -1962,6 +2003,7 @@ class Agent:
         self.sudo_pw = None   # sudo password for this session only (Kali etc.); never stored or sent anywhere
         self.notes = []       # things to tell the model with the next user message (e.g. an /undo)
         self.cwd = str(Path.home())
+        self.stop = threading.Event()  # set by the web UI / Discord "stop" button
         self.client = None
         self.connect()
 
@@ -2152,7 +2194,8 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                     if self.cfg.get("no_stream"):
                         msg = self.client.chat(**kw)
                     else:
-                        msg = self.client.chat_stream(on_event=lambda k, d: self.on_stream(th, k, d), **kw)
+                        msg = self.client.chat_stream(on_event=lambda k, d: (self.check_stop(), self.on_stream(th, k, d)),
+                                                       **kw)
                 self.count_tokens()
                 return msg
             except APIError as e:
@@ -2165,20 +2208,20 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                     save_config(self.cfg)
                     continue
                 if e.status == 401:
-                    console.print(f"[red]✗ Invalid API key.[/] Set a new one: [{ACCENT}]/key[/]")
+                    fail(f"[red]✗ Invalid API key.[/] Set a new one: [{ACCENT}]/key[/]")
                 elif e.status == 404:
-                    console.print(f"[red]✗ Model '{self.model}' not found.[/] Pick another: [{ACCENT}]/model[/]")
+                    fail(f"[red]✗ Model '{self.model}' not found.[/] Pick another: [{ACCENT}]/model[/]")
                 elif e.status == 429:
-                    console.print(f"[{WARN}]✗ Rate limited. Wait a minute (or /clear to send fewer tokens).[/]")
+                    fail(f"[{WARN}]✗ Rate limited. Wait a minute (or /clear to send fewer tokens).[/]")
                 elif e.status == 0 and self.provider == "ollama":
-                    console.print("[red]✗ Ollama is not responding.[/] Start it: [cyan]sudo systemctl start ollama[/]")
+                    fail("[red]✗ Ollama is not responding.[/] Start it: [cyan]sudo systemctl start ollama[/]")
                 elif e.status == 0:
-                    console.print(f"[red]✗ No connection.[/] Offline? Switch: [{ACCENT}]/provider[/] → ollama")
+                    fail(f"[red]✗ No connection.[/] Offline? Switch: [{ACCENT}]/provider[/] → ollama")
                 else:
-                    console.print(f"[red]✗ API error {e.status}:[/] {e.message[:300]}")
+                    fail(f"[red]✗ API error {e.status}:[/] {e.message[:300]}")
                 return None
             except (KeyError, IndexError, ValueError) as e:
-                console.print(f"[red]✗ Unexpected reply from the provider:[/] {e}")
+                fail(f"[red]✗ Unexpected reply from the provider:[/] {e}")
                 return None
         return None
 
@@ -2214,6 +2257,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         self.messages.append({"role": "user", "content": sent})
         try:
             for _ in range(MAX_TOOL_STEPS):
+                self.check_stop()
                 msg = self.call_llm()
                 if msg is None:
                     return
@@ -2234,22 +2278,35 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 if content and content.strip():
                     say(content)
                 if not calls:
-                    if self.cfg.get("speak") and content:
+                    if self.cfg.get("speak") and content and not remote():
                         speak(content)
                     return
                 for tc in entry["tool_calls"]:
+                    self.check_stop()
                     result = self.exec_tool(tc["function"]["name"], tc["function"]["arguments"])
                     self.messages.append({"role": "tool", "tool_call_id": tc["id"], "content": clip(result)})
-            console.print(f"[{WARN}]Too many steps in a row — paused. Say 'continue' to go on.[/]")
+            fail(f"[{WARN}]Too many steps in a row — paused. Say 'continue' to go on.[/]")
         except KeyboardInterrupt:
             self.repair()
+            emit("tool", name="stopped", arg="", mark="⏹", bad=False)
             console.print(Text("⏹ interrupted", style=DIM))
+
+    def check_stop(self):
+        if self.stop.is_set():
+            self.stop.clear()
+            raise KeyboardInterrupt
 
     # -- permissions --
     def permit(self, title, body, allow_key, allow_label):
         """Returns (allowed: bool, feedback: str|None)."""
         if self.cfg.get("auto_approve") or allow_key in self.allowed:
             return True, None
+        if remote():
+            c = REMOTE.hub.ask(title, body, ["Yes", "Always", "No"])
+            self.check_stop()
+            if c == 1:
+                self.allowed.add(allow_key)
+            return c in (0, 1), None
         c = choose(["Yes", allow_label, "No, and tell it what to do instead"], title=title, body=body)
         if c == 0:
             return True, None
@@ -2630,6 +2687,12 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             self.memory_menu()
         elif cmd == "rain":
             rain()
+        elif cmd == "web":
+            serve(self, web_port=int(arg) if arg.isdigit() else self.cfg.get("web_port", 8765))
+        elif cmd == "discord":
+            if arg == "reset":
+                discord_setup(self.cfg, reset=True)
+            serve(self, discord=True)
         elif cmd == "icons":
             styles = ["emoji", "nerd", "badge"]
             sample = ["snake.py", "app.js", "main.rs", "run.sh", "index.html", "Main.java"]
@@ -2704,6 +2767,803 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             console.print(f"Unknown command /{cmd}. [{ACCENT}]/help[/]")
 
 
+# ───────────────────────────── remote: web UI + Discord ─────────────────────────────
+# Both are pure stdlib (http.server, ssl sockets): no new dependencies, a few KB of code.
+# One conversation, one turn at a time. Whatever the terminal shows is mirrored as events (see emit()).
+
+class Hub:
+    """Runs remote turns one at a time and fans their output out: every event lands in the web UI's log,
+    and front-ends (Discord) get it too and pick the ones for turns they started."""
+
+    def __init__(self, agent):
+        self.agent = agent
+        self.lock = threading.Lock()
+        self.cond = threading.Condition()
+        self.log = deque(maxlen=500)
+        self.seq = 0
+        self.pending = {}      # ask id -> {"done": Event, "choice": int|None}
+        self.fronts = []       # objects with on_event(ev)
+        self.origin = None     # "web" or "discord:<channel id>" while a turn runs
+        self.sampler = Sampler()
+        self.started = time.time()
+
+    @property
+    def busy(self):
+        return self.lock.locked()
+
+    def publish(self, kind, **data):
+        with self.cond:
+            self.seq += 1
+            ev = dict(data, kind=kind, id=self.seq, origin=self.origin)
+            self.log.append(ev)
+            self.cond.notify_all()
+        for f in self.fronts:
+            try:
+                f.on_event(ev)
+            except Exception as e:
+                console.print(Text(f"  {type(f).__name__}: {e}", style=FAINT))
+        return ev
+
+    def events_after(self, last, timeout=15.0):
+        with self.cond:
+            if last > self.seq:  # the server restarted under an open page
+                last = 0
+            if self.seq <= last:
+                self.cond.wait(timeout)
+            return [e for e in self.log if e["id"] > last]
+
+    def ask(self, title, body, labels, timeout=900):
+        """A permission question for whoever is remote. Returns the chosen index, or None (stop / timeout)."""
+        aid = uuid.uuid4().hex[:12]
+        slot = self.pending[aid] = {"done": threading.Event(), "choice": None}
+        self.publish("ask", ask=aid, title=title, body=(body or "")[:3000], options=labels)
+        console.print(Text.assemble(("? ", f"bold {WARN}"), (title, "bold"), ("  · answer in the web UI / Discord",
+                                                                             FAINT)))
+        end = time.monotonic() + timeout
+        while not slot["done"].wait(0.4):
+            if self.agent.stop.is_set() or time.monotonic() > end:
+                break
+        self.pending.pop(aid, None)
+        c = slot["choice"]
+        self.publish("answered", ask=aid, choice=c, label=labels[c] if c is not None else "no answer")
+        return c
+
+    def answer(self, aid, choice):
+        slot = self.pending.get(str(aid))
+        if not slot or slot["done"].is_set() or choice not in (0, 1, 2):
+            return False
+        slot["choice"] = choice
+        slot["done"].set()
+        return True
+
+    def stop(self):
+        if self.busy:
+            self.agent.stop.set()
+
+    def run(self, text, origin, who=""):
+        """Start a turn in the background. False if one is already running."""
+        text = text.strip()[:8000]
+        if not text or not self.lock.acquire(blocking=False):
+            return False
+
+        def work():
+            REMOTE.hub, self.origin = self, origin
+            self.agent.stop.clear()
+            try:
+                self.publish("user", text=text, who=who)
+                src = who or origin.split(":")[0]
+                console.print(Text.assemble(("❯ ", f"bold {ACCENT}"), (text, "white"), (f"  ({src})", FAINT)))
+                self.command(text) if text.startswith("/") else self.agent.turn(text)
+            except Exception as e:
+                fail(f"[red]✗ {type(e).__name__}:[/] {escape(str(e))}")
+            finally:
+                self.publish("done")
+                self.origin = REMOTE.hub = None
+                self.agent.stop.clear()
+                self.lock.release()
+                console.print()
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
+
+    def command(self, line):
+        cmd, _, arg = line[1:].partition(" ")
+        a = self.agent
+        if cmd == "clear":
+            a.messages.clear()
+            a.allowed.clear()
+            with self.cond:
+                self.log.clear()
+            self.publish("clear")
+        elif cmd == "status":
+            s = system_status()
+            say("```\n" + "\n".join(f"{k:<12} {v}" for k, v in s.items() if v not in (None, {}, [])) + "\n```")
+        elif cmd in ("model", "models") and arg.strip():
+            a.cfg["models"][a.provider] = arg.strip()
+            save_config(a.cfg)
+            tool_line("model", a.model)
+        else:
+            say("Remote commands: `/status` · `/clear` · `/model <name>` · `stop` stops a reply.\n"
+                "Everything else (`/provider`, `/key`, `/yolo`, `/wifi` …) only on the deck itself.")
+
+    def state(self):
+        a, s = self.agent, self.sampler
+        used, total = s.mem()
+        rx, tx = s.net()
+        du = shutil.disk_usage("/")
+        ssid, sig = s.wifi()
+        bat = s.battery()
+        return {"name": NAME, "version": VERSION, "host": socket.gethostname(), "provider": a.provider,
+                "model": a.model, "tokens": a.tokens, "yolo": bool(a.cfg.get("auto_approve")), "busy": self.busy,
+                "theme": THEMES[THEME], "cpu": round(s.cpu(), 1), "temp": s.temp(), "mem": [used, total],
+                "disk": [du.used / 2**30, du.total / 2**30], "net": [rx, tx], "wifi": [ssid, sig],
+                "bat": list(bat) if bat else None, "cwd": short_path(a.cwd)}
+
+
+def escape(s):
+    return s.replace("[", r"\[")
+
+
+def lan_ips():
+    ips = []
+    try:  # the address the default route uses (no packet is sent)
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as u:
+            u.connect(("10.255.255.255", 1))
+            ips.append(u.getsockname()[0])
+    except OSError:
+        pass
+    if not IS_WIN:
+        for line in (run_quiet(["ip", "-4", "-o", "addr", "show"]) or "").splitlines():
+            p = line.split()
+            if len(p) > 3 and p[1] != "lo" and p[3].split("/")[0] not in ips:
+                ips.append(p[3].split("/")[0])
+    return ips or ["127.0.0.1"]
+
+
+# ── web UI ──
+
+class WebHandler(http.server.BaseHTTPRequestHandler):
+    hub = None
+    token = ""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body=b"", ctype="application/json", extra=()):
+        if isinstance(body, str):
+            body = body.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        for k, v in extra:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj, ensure_ascii=False))
+
+    def _authed(self):
+        m = re.search(r"(?:^|;\s*)liagent=([\w-]+)", self.headers.get("Cookie", ""))
+        return bool(m) and hmac.compare_digest(m.group(1), self.token)
+
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if u.path == "/" and q.get("t") and hmac.compare_digest(q["t"][0], self.token):
+            return self._send(303, extra=[("Location", "/"), (
+                "Set-Cookie", f"liagent={self.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")])
+        if not self._authed():
+            return self._send(401, LOCKED_HTML, "text/html; charset=utf-8")
+        if u.path == "/":
+            self._send(200, WEB_HTML, "text/html; charset=utf-8",
+                       [("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; "
+                                                    "script-src 'unsafe-inline'; img-src 'self' data:")])
+        elif u.path == "/api/state":
+            self._json(self.hub.state())
+        elif u.path == "/api/events":
+            self.events(int((q.get("after") or ["0"])[0] or 0))
+        else:
+            self._send(404, "{}")
+
+    def events(self, last):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            while True:
+                evs = self.hub.events_after(last)
+                out = "".join(f"data: {json.dumps(e, ensure_ascii=False)}\n\n" for e in evs) or ": ping\n\n"
+                if evs:
+                    last = evs[-1]["id"]
+                self.wfile.write(out.encode())
+                self.wfile.flush()
+        except (OSError, ValueError):
+            pass
+
+    def do_POST(self):
+        # the custom header can't be sent cross-site without a CORS preflight we never answer: no CSRF
+        if not self._authed() or self.headers.get("X-Liagent") != "1":
+            return self._send(401, "{}")
+        n = int(self.headers.get("Content-Length") or 0)
+        try:
+            body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+        except ValueError:
+            return self._send(400, "{}")
+        path, hub = urllib.parse.urlsplit(self.path).path, self.hub
+        if path == "/api/send":
+            ok = hub.run(str(body.get("text", "")), "web", "web")
+            self._json({"ok": ok, "busy": not ok}, 200 if ok else 409)
+        elif path == "/api/answer":
+            self._json({"ok": hub.answer(body.get("ask"), body.get("choice"))})
+        elif path == "/api/stop":
+            hub.stop()
+            self._json({"ok": True})
+        else:
+            self._send(404, "{}")
+
+
+class WebServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = not IS_WIN  # on Windows this lets two servers share a port
+
+
+def start_web(hub, port):
+    cfg = hub.agent.cfg
+    if not cfg.get("web_token"):
+        cfg["web_token"] = secrets.token_urlsafe(12)
+        save_config(cfg)
+    handler = type("Handler", (WebHandler,), {"hub": hub, "token": cfg["web_token"]})
+    srv = WebServer(("0.0.0.0", port), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, [f"http://{ip}:{port}/?t={cfg['web_token']}" for ip in lan_ips()]
+
+
+# ── Discord ──
+
+class WSClosed(ConnectionError):
+    def __init__(self, code, reason=""):
+        super().__init__(f"websocket closed {code} {reason}")
+        self.code = code
+
+
+class WebSocket:
+    """Just enough RFC 6455 for the Discord gateway: TLS, masked client frames, text, ping/pong, close."""
+
+    def __init__(self, url, timeout=30):
+        u = urllib.parse.urlsplit(url)
+        raw = socket.create_connection((u.hostname, u.port or 443), timeout=timeout)
+        self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=u.hostname)
+        self.buf, self.wlock = b"", threading.Lock()
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET {u.path or '/'}?{u.query} HTTP/1.1\r\nHost: {u.hostname}\r\nUpgrade: websocket\r\n"
+                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+                           f"User-Agent: {NAME}/{VERSION}\r\n\r\n").encode())
+        while b"\r\n\r\n" not in self.buf:
+            self._fill()
+        head, _, self.buf = self.buf.partition(b"\r\n\r\n")
+        if b" 101 " not in head.split(b"\r\n")[0] + b" ":
+            raise ConnectionError(head.split(b"\r\n")[0].decode(errors="replace"))
+
+    def _fill(self):
+        d = self.sock.recv(65536)
+        if not d:
+            raise WSClosed(1006, "connection lost")
+        self.buf += d
+
+    def _read(self, n):
+        while len(self.buf) < n:
+            self._fill()
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def send(self, data, op=1):
+        data = data.encode() if isinstance(data, str) else data
+        n, mask = len(data), os.urandom(4)
+        head = bytes([0x80 | op]) + (bytes([0x80 | n]) if n < 126 else bytes([0xFE]) + n.to_bytes(2, "big")
+                                     if n < 65536 else bytes([0xFF]) + n.to_bytes(8, "big"))
+        masked = (int.from_bytes(data, "big") ^ int.from_bytes((mask * (n // 4 + 1))[:n], "big")).to_bytes(n, "big")
+        with self.wlock:
+            self.sock.sendall(head + mask + masked)
+
+    def recv(self):
+        parts = []
+        while True:
+            b0, b1 = self._read(2)
+            op, n = b0 & 0x0F, b1 & 0x7F
+            n = int.from_bytes(self._read(2 if n == 126 else 8), "big") if n >= 126 else n
+            mask = self._read(4) if b1 & 0x80 else None
+            data = self._read(n)
+            if mask:
+                data = bytes(c ^ mask[i % 4] for i, c in enumerate(data))
+            if op == 8:
+                raise WSClosed(int.from_bytes(data[:2], "big") if len(data) >= 2 else 1005,
+                               data[2:].decode(errors="replace"))
+            if op == 9:
+                self.send(data, 10)
+            elif op in (0, 1, 2):
+                parts.append(data)
+                if b0 & 0x80:
+                    return b"".join(parts).decode("utf-8")
+
+    def close(self):
+        try:
+            self.send(b"\x03\xe8", 8)
+        except OSError:
+            pass
+        self.sock.close()
+
+
+DISCORD_API = "https://discord.com/api/v10"
+DISCORD_INTENTS = (1 << 9) | (1 << 12)  # guild + DM messages; content arrives for DMs and @mentions without the
+#                                         privileged Message Content intent, so no portal switch is needed
+DISCORD_PERMS = 1024 | 2048 | 65536     # view channel, send messages, read history
+
+
+def discord_api(token, method, path, body=None):
+    req = urllib.request.Request(DISCORD_API + path, method=method,
+                                 data=None if body is None else json.dumps(body).encode(),
+                                 headers={"Authorization": f"Bot {token}", "Content-Type": "application/json",
+                                          "User-Agent": f"DiscordBot (https://github.com/Kuloka/liagent, {VERSION})"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                raw = r.read()
+            return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", "replace")
+            if e.code == 429 and attempt < 2:
+                try:
+                    time.sleep(min(float(json.loads(raw).get("retry_after", 1)), 15))
+                except ValueError:
+                    time.sleep(2)
+                continue
+            raise APIError(e.code, raw[:200])
+        except (urllib.error.URLError, OSError) as e:
+            if attempt == 2:
+                raise APIError(0, str(getattr(e, "reason", e)))
+            time.sleep(2)
+
+
+def discord_chunks(text, n=1900):
+    """Split for Discord's 2000-char limit without breaking ``` code blocks."""
+    out, cur, fence = [], "", None
+    lines = []
+    for line in text.split("\n"):
+        lines += [line[i:i + n] for i in range(0, len(line), n)] or [""]
+    for line in lines:
+        if cur and len(cur) + len(line) + 5 > n:
+            out.append(cur + ("\n```" if fence else ""))
+            cur = fence or ""
+        cur = f"{cur}\n{line}" if cur else line
+        if line.lstrip().startswith("```"):
+            fence = None if fence else line.strip()
+    if cur.strip():
+        out.append(cur)
+    return out
+
+
+def tick(s):
+    return s.replace("`", "ˋ")
+
+
+class Discord:
+    def __init__(self, hub):
+        self.hub, self.cfg = hub, hub.agent.cfg
+        conf = self.cfg.setdefault("discord", {})
+        self.token, self.users = conf["token"], set(conf.get("users", []))
+        self.code, self.tries = f"{secrets.randbelow(10**6):06d}", 0   # pairing code, shown on the deck only
+        self.me, self.alive, self.ws = None, True, None
+        self.buf, self.asks, self.typed = [], {}, 0.0
+
+    def api(self, method, path, body=None):
+        return discord_api(self.token, method, path, body)
+
+    def post(self, channel, text):
+        for part in discord_chunks(text) or ["…"]:
+            self.api("POST", f"/channels/{channel}/messages", {"content": part, "allowed_mentions": {"parse": []}})
+
+    # -- turn output → messages --
+    def flush(self, channel, extra=""):
+        text = "\n".join(self.buf + ([extra] if extra else []))
+        self.buf = []
+        if text.strip():
+            self.post(channel, text)
+
+    def on_event(self, ev):
+        origin = ev.get("origin") or ""
+        if not origin.startswith("discord:"):
+            return
+        ch, k = origin.split(":", 1)[1], ev["kind"]
+        if k == "busy" and time.monotonic() - self.typed > 8:
+            self.typed = time.monotonic()
+            self.api("POST", f"/channels/{ch}/typing")
+        elif k == "tool":
+            self.buf.append(f"{'❌' if ev.get('bad') else ev['mark']} **{tick(ev['name'])}**" +
+                            (f"  `{tick(ev['arg'][:180])}`" if ev.get("arg") else ""))
+        elif k == "out":
+            lines = ev["text"].splitlines()
+            body = "\n".join(lines[:12]) + (f"\n… +{len(lines) - 12} lines" if len(lines) > 12 else "")
+            self.buf.append(f"```\n{tick(body[:900])}\n```")
+        elif k == "diff":
+            self.buf.append("```diff\n" + tick("\n".join(ev["lines"][:14])[:900]) + "\n```")
+        elif k == "say":
+            self.flush(ch, ev["text"])
+        elif k == "error":
+            self.flush(ch, f"⚠️ {ev['text']}")
+        elif k == "ask":
+            self.flush(ch)
+            row = [{"type": 2, "style": s, "label": lab, "custom_id": f"lia:{ev['ask']}:{i}"}
+                   for i, (lab, s) in enumerate(zip(ev["options"], (3, 1, 4)))]
+            text = f"🔐 **{tick(ev['title'])}**\n```\n{tick(ev['body'][:1500])}\n```"
+            msg = self.api("POST", f"/channels/{ch}/messages", {
+                "content": text, "components": [{"type": 1, "components": row}], "allowed_mentions": {"parse": []}})
+            self.asks[ev["ask"]] = (ch, msg["id"], text)
+        elif k == "answered" and ev["ask"] in self.asks:
+            ch2, mid, text = self.asks.pop(ev["ask"])
+            self.api("PATCH", f"/channels/{ch2}/messages/{mid}", {"content": f"{text}\n→ **{ev['label']}**",
+                                                                   "components": []})
+        elif k == "done":
+            self.flush(ch)
+
+    # -- gateway --
+    def run(self):
+        delay = 2
+        while self.alive:
+            try:
+                self.session()
+                delay = 2
+            except WSClosed as e:
+                if e.code in (4004, 4010, 4011, 4012, 4013, 4014):
+                    fail(f"[red]✗ discord: closed with {e.code}[/] — " +
+                         ("bad token: liagent --discord reset" if e.code == 4004 else "can't reconnect"))
+                    return
+            except Exception as e:
+                if self.alive:
+                    console.print(Text(f"  discord: {type(e).__name__}: {e} — reconnecting in {delay}s", style=FAINT))
+            if self.alive:
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
+
+    def session(self):
+        ws = self.ws = WebSocket("wss://gateway.discord.gg/?v=10&encoding=json")
+        hello = json.loads(ws.recv())
+        every = hello["d"]["heartbeat_interval"] / 1000
+        ws.sock.settimeout(every + 20)  # silence longer than a heartbeat cycle = dead link
+        seq, stop = [None], threading.Event()
+
+        def beat():
+            wait = every * random.random()
+            while not stop.wait(wait):
+                try:
+                    ws.send(json.dumps({"op": 1, "d": seq[0]}))
+                except OSError:
+                    return
+                wait = every
+
+        threading.Thread(target=beat, daemon=True).start()
+        ws.send(json.dumps({"op": 2, "d": {"token": self.token, "intents": DISCORD_INTENTS,
+                                           "properties": {"os": sys.platform, "browser": NAME, "device": NAME}}}))
+        try:
+            while self.alive:
+                msg = json.loads(ws.recv())
+                seq[0] = msg.get("s") if msg.get("s") is not None else seq[0]
+                if msg["op"] == 1:
+                    ws.send(json.dumps({"op": 1, "d": seq[0]}))
+                elif msg["op"] in (7, 9):
+                    return
+                elif msg["op"] == 0:
+                    threading.Thread(target=self.dispatch, args=(msg["t"], msg["d"]), daemon=True).start()
+        finally:
+            stop.set()
+            ws.close()
+
+    def dispatch(self, kind, d):
+        try:
+            if kind == "READY":
+                self.me = d["user"]
+                tool_line("discord", f"online as {self.me['username']}", mark="●", style="green")
+            elif kind == "MESSAGE_CREATE":
+                self.message(d)
+            elif kind == "INTERACTION_CREATE" and d.get("type") == 3:
+                self.button(d)
+        except Exception as e:
+            console.print(Text(f"  discord {kind}: {type(e).__name__}: {e}", style=FAINT))
+
+    def message(self, d):
+        a = d["author"]
+        if a.get("bot") or not self.me:
+            return
+        text, ch, uid = d.get("content", ""), d["channel_id"], a["id"]
+        if d.get("guild_id"):  # in servers only when @mentioned
+            if not any(m["id"] == self.me["id"] for m in d.get("mentions", [])):
+                return
+            text = re.sub(rf"<@!?{self.me['id']}>", "", text)
+        text = text.strip()
+        if uid not in self.users:
+            guess = re.sub(r"\D", "", text)
+            if self.code and len(guess) == 6 and hmac.compare_digest(guess, self.code):
+                self.users.add(uid)
+                self.cfg["discord"]["users"] = sorted(self.users)
+                save_config(self.cfg)
+                self.code = None
+                tool_line("discord", f"paired with {a['username']}", mark="✓", style="green")
+                self.post(ch, f"✅ Paired with **{tick(socket.gethostname())}**. Just write what you need. "
+                              "`stop` stops a reply, `/status` · `/clear` · `/model <name>`.")
+            elif len(guess) == 6 and self.code:
+                self.tries += 1
+                if self.tries >= 5:
+                    self.code = None
+                    tool_line("discord", "5 wrong pairing codes — pairing off until restart", mark="!", style=WARN)
+                self.post(ch, "❌ Wrong code.")
+            elif not d.get("guild_id"):
+                self.post(ch, "🔒 This deck isn't paired with you. Send the 6-digit code shown on the deck.")
+            return
+        if text.lower() in ("stop", "/stop", "стоп"):
+            self.hub.stop()
+            return self.post(ch, "⏹ stopping…" if self.hub.busy else "nothing to stop")
+        if not text:
+            return self.post(ch, "👋 Write what you need: `cpu temp?`, `free disk space`, `/status`")
+        if not self.hub.run(text, f"discord:{ch}", a.get("global_name") or a["username"]):
+            self.post(ch, "⏳ Busy with another request — wait, or say `stop`.")
+
+    def button(self, d):
+        user = (d.get("member") or {}).get("user") or d.get("user") or {}
+        reply = f"/interactions/{d['id']}/{d['token']}/callback"
+        if user.get("id") not in self.users:
+            return self.api("POST", reply, {"type": 4, "data": {"content": "Not your deck.", "flags": 64}})
+        self.api("POST", reply, {"type": 6})  # ack; the message is updated by the "answered" event
+        _, aid, choice = d["data"]["custom_id"].split(":")
+        if not self.hub.answer(aid, int(choice)) and d.get("message"):
+            self.api("PATCH", f"/channels/{d['channel_id']}/messages/{d['message']['id']}",
+                     {"content": d["message"]["content"] + "\n→ *expired*", "components": []})
+
+
+def discord_setup(cfg, reset=False):
+    """Token → check it → invite link. Returns True when a working token is saved."""
+    conf = cfg.setdefault("discord", {})
+    if reset:
+        conf.clear()
+    if not conf.get("token"):
+        console.print(Panel(Text.assemble(
+            ("1. ", ACCENT), "discord.com/developers/applications → New Application\n",
+            ("2. ", ACCENT), "Bot → Reset Token → copy it\n",
+            ("3. ", ACCENT), "paste it below (hidden). It stays in this deck's config file."),
+            title="Discord bot", border_style=BORDER, box=box.ROUNDED, expand=False))
+        token = text_input("bot token", password=True)
+        if not token:
+            return False
+        conf["token"] = token
+    try:
+        with Thinking("Checking the token"):
+            me = discord_api(conf["token"], "GET", "/users/@me")
+    except APIError as e:
+        fail(f"[red]✗ discord said {e.status}[/] — " + ("wrong token" if e.status == 401 else escape(e.message)))
+        if e.status == 401:
+            conf.pop("token", None)
+            save_config(cfg)
+        return False
+    conf["app_id"] = me["id"]
+    save_config(cfg)
+    return True
+
+
+def serve(agent, web_port=None, discord=False):
+    """Run the web UI and/or the Discord bot until ctrl+c. The terminal shows everything they do."""
+    hub, srv, bot = Hub(agent), None, None
+    rows = []
+    if web_port:
+        try:
+            srv, urls = start_web(hub, web_port)
+        except OSError as e:
+            fail(f"[red]✗ web UI: port {web_port} — {escape(str(e))}[/]  try: liagent --web 8080")
+            return
+        rows += [("web", urls[0])] + [("", u) for u in urls[1:3]]
+    if discord:
+        if not discord_setup(agent.cfg):
+            if not srv:
+                return
+        else:
+            bot = Discord(hub)
+            hub.fronts.append(bot)
+            threading.Thread(target=bot.run, daemon=True).start()
+            app = agent.cfg["discord"]["app_id"]
+            rows.append(("invite", f"https://discord.com/oauth2/authorize?client_id={app}&scope=bot"
+                                   f"&permissions={DISCORD_PERMS}"))
+            rows.append(("pair", Text.assemble("DM the bot ", (bot.code, f"bold {WARN}"),
+                                               (f"  ({len(bot.users)} paired)" if bot.users else "", FAINT))))
+    if not rows:
+        return
+    g = Table.grid(padding=(0, 2))
+    g.add_column(style=f"bold {ACCENT2}", no_wrap=True)
+    g.add_column(overflow="fold")
+    for k, v in rows:
+        g.add_row(k, v)
+    console.print(Panel(g, title=Text("remote", style=f"bold {ACCENT}"), border_style=BORDER, box=box.ROUNDED,
+                        subtitle=Text("ctrl+c to stop", style=FAINT), expand=False))
+    if srv:
+        console.print(Text("  the link holds a secret: open it on your phone (same Wi-Fi), don't share it",
+                           style=FAINT))
+    console.print()
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        agent.stop.set()
+        if bot:
+            bot.alive = False
+            if bot.ws:
+                bot.ws.close()
+        if srv:
+            srv.shutdown()
+            srv.server_close()
+        hub.lock.acquire(timeout=5)
+        agent.stop.clear()
+        tool_line("remote", "off", mark="○")
+
+
+def install_service(args):
+    """A systemd user service so the deck answers on Discord / the web from boot, no terminal needed."""
+    if IS_WIN:
+        console.print("systemd services are Linux-only. On Windows run: liagent --serve")
+        return
+    unit_dir = Path.home() / ".config" / "systemd" / "user"
+    unit_dir.mkdir(parents=True, exist_ok=True)
+    exe = shutil.which("liagent") or f"{sys.executable} {Path(__file__).resolve()}"
+    (unit_dir / "liagent.service").write_text(
+        f"[Unit]\nDescription={NAME} remote (web UI + Discord)\nAfter=network-online.target\n\n"
+        f"[Service]\nExecStart={exe} --serve {' '.join(args)}\nRestart=on-failure\nRestartSec=10\n"
+        f"Environment=PYTHONUNBUFFERED=1\n\n[Install]\nWantedBy=default.target\n")
+    for cmd in (["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "liagent"]):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode:
+            fail(f"[red]✗ {' '.join(cmd)}:[/] {escape(r.stderr.strip())}")
+            return
+    tool_line("service", "liagent --serve runs in the background now", mark="✓", style="green")
+    tool_out("logs: journalctl --user -u liagent -f   ·   stop: systemctl --user disable --now liagent\n"
+             f"start at boot without logging in: sudo loginctl enable-linger {getpass.getuser()}")
+
+
+LOCKED_HTML = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
+<title>liagent</title><body style="background:#0b0908;color:#aaa;font:15px ui-monospace,monospace;padding:2em">
+<p style="color:#ff6a1a">◆ liagent</p><p>Locked. Open the link the deck printed (it ends with <b>?t=…</b>).</p>"""
+
+
+WEB_HTML = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
+<meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name=theme-color content="#0b0908"><title>liagent</title>
+<style>
+:root{--a:#ff6a1a;--a2:#ffb347;--g:#ff2e2e;--w:#ffd23f;--b:#6b2d0f;--bg:#0b0908;--p:#14100e;--t:#e6e1dc;--d:#8a817a;
+--m:ui-monospace,"JetBrains Mono","Cascadia Code",Menlo,Consolas,monospace}
+*{box-sizing:border-box}html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--t);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;
+flex-direction:column;background-image:radial-gradient(ellipse at top,color-mix(in srgb,var(--a) 9%,transparent),transparent 60%)}
+body:after{content:"";position:fixed;inset:0;pointer-events:none;background:repeating-linear-gradient(0deg,#0000 0 2px,#0000000d 2px 3px)}
+header{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--b)}
+.logo{font:800 17px var(--m);letter-spacing:.18em;background:linear-gradient(90deg,var(--a),var(--g));
+-webkit-background-clip:text;background-clip:text;color:transparent}
+.pill{font:12px var(--m);color:var(--d);border:1px solid var(--b);border-radius:99px;padding:2px 9px;white-space:nowrap;
+overflow:hidden;text-overflow:ellipsis;max-width:46vw}.pill b{color:var(--a2);font-weight:500}
+#dot{width:8px;height:8px;border-radius:50%;background:#555;margin-left:auto;flex:none}#dot.on{background:#4ade80;box-shadow:0 0 8px #4ade80}
+#yolo{display:none;color:var(--w);border-color:var(--w)}
+#hud{display:flex;gap:8px;padding:8px 14px;overflow-x:auto;scrollbar-width:none;border-bottom:1px solid #ffffff0d}
+.tile{flex:1 0 104px;background:var(--p);border:1px solid #ffffff0f;border-radius:10px;padding:6px 9px;font:12px var(--m)}
+.tile i{font-style:normal;color:var(--d);font-size:10px;letter-spacing:.12em}.tile div{font-size:15px;font-weight:600}
+.tile svg{width:100%;height:18px;display:block}.bar{height:4px;background:#ffffff14;border-radius:2px;margin-top:5px}
+.bar span{display:block;height:100%;border-radius:2px;background:linear-gradient(90deg,var(--a),var(--g))}
+main{flex:1;overflow-y:auto;overflow-x:hidden;padding:14px;display:flex;flex-direction:column;gap:9px}
+.empty{margin:auto;text-align:center;color:var(--d);font:13px var(--m)}.empty b{display:block;font-size:42px;color:var(--a);
+text-shadow:0 0 24px var(--g)}
+.u{align-self:flex-end;max-width:85%;background:color-mix(in srgb,var(--a) 16%,var(--p));border:1px solid var(--b);
+border-radius:14px 14px 3px 14px;padding:7px 12px;white-space:pre-wrap;word-break:break-word}
+.u small{display:block;font:10px var(--m);color:var(--d);text-align:right}
+.ai{max-width:94%;padding-left:16px;position:relative;word-break:break-word}
+.ai:before{content:"◆";position:absolute;left:0;color:var(--a);font-size:11px;top:3px}
+.ai p{margin:.25em 0}.ai ul{margin:.2em 0;padding-left:1.2em}.ai h3{margin:.4em 0 .1em;font-size:15px;color:var(--a2)}
+code{font:13px var(--m);background:#ffffff12;padding:1px 5px;border-radius:4px;color:var(--a2)}
+pre{font:12.5px/1.45 var(--m);background:#00000059;border:1px solid #ffffff0f;border-radius:8px;padding:8px 10px;
+margin:4px 0;overflow-x:auto;white-space:pre-wrap;word-break:break-all}pre code{background:none;padding:0;color:var(--t)}
+.tl{font:13px var(--m);color:var(--d)}.tl em{font-style:normal;color:var(--g)}.tl b{color:var(--t);font-weight:600}
+.tl.bad em,.tl.bad b{color:#ff6b6b}
+details{font:12px var(--m);margin:-4px 0 0 16px}summary{color:var(--d);cursor:pointer;list-style:none}
+summary:before{content:"└ "}details pre{margin-top:3px}.out{margin:-4px 0 0 16px;color:var(--d)}.out.bad,.bad pre{color:#ff8a8a}
+.diff{margin:-4px 0 0 16px}.diff .p{color:#5fd75f}.diff .m{color:#ff6b6b}.diff .c{color:#6c6c6c}
+.err{color:#ff8a8a;font:13px var(--m);border-left:2px solid #ff6b6b;padding-left:8px}
+.ask{border:1px solid var(--w);border-radius:12px;background:color-mix(in srgb,var(--w) 6%,var(--p));padding:10px 12px;
+box-shadow:0 0 22px color-mix(in srgb,var(--w) 13%,transparent)}.ask h4{margin:0 0 4px;color:var(--w);font-size:14px}
+.ask .btns{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+button{font:600 13px var(--m);border-radius:8px;border:1px solid var(--b);background:var(--p);color:var(--t);
+padding:7px 14px;cursor:pointer}button:hover{border-color:var(--a)}button.y{background:var(--a);color:#160800;border-color:var(--a)}
+button.n{color:#ff8a8a}.ask.done{border-color:#ffffff1f;box-shadow:none;opacity:.75}.ask .res{font:12px var(--m);color:var(--a2)}
+#busy{display:none;align-items:center;gap:9px;padding:6px 16px;font:13px var(--m);color:var(--a)}
+#busy.on{display:flex}#busy i{font-style:normal;animation:p 1s infinite}#busy span{background:linear-gradient(90deg,var(--a) 40%,#fff 50%,var(--a) 60%);
+background-size:300% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:s 1.6s linear infinite}
+#busy small{color:var(--d)}#busy button{margin-left:auto;padding:3px 10px;font-size:12px}
+@keyframes p{50%{opacity:.25}}@keyframes s{from{background-position:100%}to{background-position:0}}
+footer{padding:8px 12px calc(10px + env(safe-area-inset-bottom));border-top:1px solid #ffffff0d}
+.chips{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;margin-bottom:7px}
+.chips button{font-weight:400;font-size:12px;padding:4px 10px;border-radius:99px;white-space:nowrap;color:var(--d)}
+form{display:flex;gap:8px;align-items:flex-end}
+textarea{flex:1;resize:none;max-height:140px;font:15px/1.4 system-ui,sans-serif;background:var(--p);color:var(--t);
+border:1px solid var(--b);border-radius:12px;padding:9px 12px;outline:none}textarea:focus{border-color:var(--a);
+box-shadow:0 0 0 3px color-mix(in srgb,var(--a) 18%,transparent)}form button{height:41px;width:46px;padding:0;font-size:17px}
+#toast{position:fixed;left:50%;top:12px;transform:translateX(-50%);background:var(--p);border:1px solid var(--w);
+color:var(--w);font:13px var(--m);padding:6px 12px;border-radius:8px;display:none;z-index:9}
+</style></head><body>
+<header><span class=logo>LIAGENT</span><span class=pill id=model>…</span><span class=pill id=yolo>⚡ yolo</span><span id=dot></span></header>
+<section id=hud></section>
+<main id=log><div class=empty id=empty><b>◆</b>your deck is listening</div></main>
+<div id=busy><i>◆</i><span id=bl>Thinking</span><small id=bt></small><button id=stop>■ stop</button></div>
+<footer><div class=chips id=chips></div>
+<form id=f><textarea id=q rows=1 placeholder="ask your deck…" autocomplete=off></textarea><button class=y>➤</button></form></footer>
+<div id=toast></div>
+<script>
+const $=s=>document.querySelector(s),log=$('#log'),E=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
+const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-Liagent':'1'},body:JSON.stringify(b||{})});
+let last=0,t0=0,hist={cpu:[],temp:[],net:[]};
+function toast(t){const e=$('#toast');e.textContent=t;e.style.display='block';clearTimeout(e._t);e._t=setTimeout(()=>e.style.display='none',2500)}
+function md(s){const parts=String(s).split(/```[^\n]*\n?/);return parts.map((p,i)=>{if(i%2)return'<pre><code>'+E(p.replace(/\n$/,''))+'</code></pre>';
+let h=E(p).replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>').replace(/(^|\s)\*([^*\n]+)\*/g,'$1<i>$2</i>');
+return h.split(/\n{2,}/).map(b=>{if(/^\s*[-*•] /m.test(b)&&b.split('\n').every(l=>/^\s*([-*•] |$)/.test(l)||l.startsWith('  ')))
+return'<ul>'+b.split('\n').filter(l=>l.trim()).map(l=>'<li>'+l.replace(/^\s*[-*•] /,'')+'</li>').join('')+'</ul>';
+if(/^#{1,4} /.test(b))return'<h3>'+b.replace(/^#+ /,'')+'</h3>';return b.trim()?'<p>'+b.replace(/\n/g,'<br>')+'</p>':''}).join('')}).join('')}
+function add(html,cls){$('#empty')?.remove();const d=document.createElement('div');d.className=cls||'';d.innerHTML=html;
+const near=log.scrollHeight-log.scrollTop-log.clientHeight<120;log.appendChild(d);if(near)log.scrollTop=log.scrollHeight;return d}
+function ev(e){last=Math.max(last,e.id);const k=e.kind;
+if(k=='user')add(E(e.text)+(e.who&&e.who!='web'?'<small>via '+E(e.who)+'</small>':''),'u');
+else if(k=='say')add(md(e.text),'ai');
+else if(k=='tool')add('<em>'+E(e.mark)+'</em> <b>'+E(e.name)+'</b>  '+E(e.arg),'tl'+(e.bad?' bad':''));
+else if(k=='out'){const l=e.text.split('\n');add(l.length>3?'<details><summary>'+E(l[0].slice(0,90))+' <i>+'+(l.length-1)+' lines</i></summary><pre>'
++E(e.text)+'</pre></details>':'<pre>'+E(e.text)+'</pre>','out'+(e.bad?' bad':''))}
+else if(k=='diff')add('<pre>'+e.lines.map(l=>'<span class='+(l[0]=='+'?'p':l[0]=='-'?'m':'c')+'>'+E(l)+'</span>').join('\n')+'</pre>','diff');
+else if(k=='error')add(E(e.text),'err');
+else if(k=='ask'){const d=add('<h4>🔐 '+E(e.title)+'</h4>'+(e.body?'<pre>'+E(e.body)+'</pre>':'')+'<div class=btns>'+e.options.map((o,i)=>
+'<button class='+['y','','n'][i]+' data-i='+i+'>'+E(o)+'</button>').join('')+'</div>','ask');d.id='a'+e.ask;
+d.querySelectorAll('button').forEach(b=>b.onclick=()=>post('/api/answer',{ask:e.ask,choice:+b.dataset.i}))}
+else if(k=='answered'){const d=$('#a'+e.ask);if(d){d.classList.add('done');d.querySelector('.btns').outerHTML='<div class=res>→ '+E(e.label)+'</div>'}}
+else if(k=='busy'){$('#busy').classList.add('on');$('#bl').textContent=e.label+'…';t0=t0||Date.now()}
+else if(k=='done'){$('#busy').classList.remove('on');t0=0}
+else if(k=='clear'){log.innerHTML='<div class=empty id=empty><b>◆</b>new conversation</div>'}}
+setInterval(()=>{if(t0)$('#bt').textContent=Math.round((Date.now()-t0)/1e3)+'s'},500);
+function connect(){const s=new EventSource('/api/events?after='+last);s.onopen=()=>$('#dot').className='on';
+s.onmessage=m=>ev(JSON.parse(m.data));s.onerror=()=>{$('#dot').className='';s.close();setTimeout(connect,2000)}}
+function spark(a,lo,hi,c){if(a.length<2)return'<svg></svg>';const w=100/(a.length-1);return'<svg viewBox="0 0 100 18" preserveAspectRatio=none><polyline fill=none stroke="'
++c+'" stroke-width=1.6 vector-effect=non-scaling-stroke points="'+a.map((v,i)=>(i*w).toFixed(1)+','+(17-16*Math.min(1,Math.max(0,(v-lo)/((hi-lo)||1)))).toFixed(1)).join(' ')+'"/></svg>'}
+const rate=b=>b>1e6?(b/1e6).toFixed(1)+' MB/s':b>1e3?(b/1e3).toFixed(0)+' KB/s':Math.round(b)+' B/s';
+const bar=f=>'<div class=bar><span style="width:'+Math.round(Math.min(1,f)*100)+'%"></span></div>';
+async function state(){try{const s=await(await fetch('/api/state')).json(),r=document.documentElement.style,t=s.theme;
+[['--a',t.accent],['--a2',t.accent2],['--g',t.glow],['--w',t.warn],['--b',t.border]].forEach(([k,v])=>r.setProperty(k,v));
+$('#model').innerHTML=E(s.host)+' · <b>'+E(s.model)+'</b>';$('#yolo').style.display=s.yolo?'inline':'none';
+const p=(k,v)=>{hist[k].push(v);if(hist[k].length>40)hist[k].shift()};p('cpu',s.cpu);p('net',s.net[0]+s.net[1]);
+let h='<div class=tile><i>CPU</i><div>'+s.cpu.toFixed(0)+'%</div>'+spark(hist.cpu,0,100,t.accent)+'</div>';
+if(s.temp!=null){p('temp',s.temp);h+='<div class=tile><i>TEMP</i><div style="color:'+(s.temp<60?'#4ade80':s.temp<75?t.warn:'#ff6b6b')+'">'
++s.temp.toFixed(1)+'°</div>'+spark(hist.temp,30,85,t.glow)+'</div>'}
+h+='<div class=tile><i>RAM</i><div>'+s.mem[0].toFixed(1)+'<small>/'+s.mem[1].toFixed(1)+'G</small></div>'+bar(s.mem[0]/s.mem[1])+'</div>';
+h+='<div class=tile><i>NET</i><div style="font-size:12px">↓'+rate(s.net[0])+'<br>↑'+rate(s.net[1])+'</div></div>';
+if(s.bat)h+='<div class=tile><i>BAT</i><div>'+Math.round(s.bat[0])+'%</div>'+bar(s.bat[0]/100)+'</div>';
+h+='<div class=tile><i>DISK</i><div>'+s.disk[0].toFixed(0)+'<small>/'+s.disk[1].toFixed(0)+'G</small></div>'+bar(s.disk[0]/s.disk[1])+'</div>';
+if(s.wifi[0])h+='<div class=tile><i>WIFI</i><div style="font-size:12px">'+E(s.wifi[0])+'<br>'+(s.wifi[1]??'?')+'%</div></div>';
+$('#hud').innerHTML=h}catch(e){}}
+const q=$('#q');async function send(t){t=t.trim();if(!t)return;const r=await post('/api/send',{text:t});
+if(r.status==409)toast('busy — wait or press stop');else if(!r.ok)toast('not sent ('+r.status+')');else q.value=''}
+$('#f').onsubmit=e=>{e.preventDefault();send(q.value);q.style.height=''};
+q.onkeydown=e=>{if(e.key=='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();$('#f').requestSubmit()}};
+q.oninput=()=>{q.style.height='';q.style.height=q.scrollHeight+'px'};$('#stop').onclick=()=>post('/api/stop');
+[['📊 status','/status'],['🌡 temp','CPU temperature?'],['💾 disk','How much free disk space?'],['📶 wifi','Which Wi-Fi am I on and how strong?'],
+['🧹 clear','/clear']].forEach(([l,t])=>{const b=document.createElement('button');b.textContent=l;b.onclick=()=>send(t);$('#chips').appendChild(b)});
+connect();state();setInterval(state,2000);
+</script></body></html>"""
+
+
+
 def welcome(agent):
     logo = Text("\n").join(gradient(line) for line in LOGO)
     info = Text.assemble(
@@ -2725,12 +3585,35 @@ def main():
     if args and args[0] in ("-h", "--help"):
         console.print("liagent                 start the chat\n"
                       "liagent --key [name]    set an API key (default: groq), hidden input\n"
-                      f"providers: {', '.join(PROVIDERS)}")
+                      "liagent --web [port]    web UI for your phone (default port 8765)\n"
+                      "liagent --discord       Discord bot (first run asks for the token; 'reset' for a new one)\n"
+                      "liagent --serve         web UI + Discord bot (if set up), no chat in the terminal\n"
+                      "liagent --service       run --serve in the background from boot (systemd)\n"
+                      f"providers: {', '.join(PROVIDERS)}", markup=False, soft_wrap=True)
         return
     if args and args[0] == "--key":
         cfg = load_config()
         provider = args[1] if len(args) > 1 and args[1] in PROVIDERS else "groq"
         prompt_key(cfg, provider)
+        return
+    if args and args[0] == "--service":
+        install_service(args[1:])
+        return
+    if args and args[0] in ("--web", "--discord", "--serve"):
+        mode, rest = args[0], args[1:]
+        cfg = load_config()
+        prov = cfg.get("provider", "groq")
+        env = PROVIDERS.get(prov, {}).get("env_key")
+        if not sys.stdin.isatty() and env and not (os.environ.get(env) or cfg.get("keys", {}).get(prov)):
+            console.print("No API key and no terminal to ask for one: run `liagent --key` first.")
+            sys.exit(1)
+        if mode == "--discord" and rest[:1] == ["reset"]:
+            discord_setup(cfg, reset=True)
+        agent = Agent()
+        welcome(agent)
+        port = int(rest[0]) if mode == "--web" and rest[:1] and rest[0].isdigit() else cfg.get("web_port", 8765)
+        serve(agent, web_port=port if mode in ("--web", "--serve") else None,
+              discord=mode == "--discord" or (mode == "--serve" and bool(agent.cfg.get("discord", {}).get("token"))))
         return
     agent = Agent()
     boot_sequence(agent)
