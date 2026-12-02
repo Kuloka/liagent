@@ -13,7 +13,7 @@ two pure-Python dependencies (~12 MB with theirs). Also runs on Windows for test
 status · opens apps, files and URLs · GPIO · Wi-Fi · voice in and out · remembers facts about your deck ·
 saves every command it runs into a cheatsheet and quizzes you on it · a web UI for your phone and a Discord bot.
 
-**Brain:** any OpenAI-compatible provider: Groq (default, free key), Cerebras, Gemini, OpenRouter, Pollinations, Mistral,
+**Brain:** any OpenAI-compatible provider: Groq (default, free key), Cerebras, Gemini, OpenRouter, Pollinations, CoArena, Mistral,
 OpenAI, DeepSeek, a custom URL, or Ollama offline.
 
 ## Install
