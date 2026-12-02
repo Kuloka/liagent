@@ -44,7 +44,7 @@ from pathlib import Path
 
 
 NAME = "liagent"
-VERSION = "0.8"
+VERSION = "0.9-zero"  # the zero-dependency edition; main has the rich + prompt_toolkit one
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:

@@ -135,7 +135,7 @@ def main():
 
     deb = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n") + \
         ar_member("control.tar.xz", tar_xz(control_entries)) + ar_member("data.tar.xz", tar_xz(data_entries))
-    out = out_dir / "liagent_all.deb"
+    out = out_dir / ("liagent-zero_all.deb" if "zero" in version else "liagent_all.deb")
     out.write_bytes(deb)
     print(f"{out}  v{version}  {len(deb) // 1024} KB  ({len(files)} files)")
 
