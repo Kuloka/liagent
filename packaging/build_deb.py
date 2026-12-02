@@ -114,7 +114,8 @@ def main():
     files = {"usr/lib/liagent/agent.py": (agent, 0o644),
              "usr/bin/liagent": (LAUNCHER.encode(), 0o755),
              "usr/share/doc/liagent/copyright": (COPYRIGHT.encode(), 0o644),
-             "usr/share/doc/liagent/README.md": (git_show("README.md"), 0o644)}
+             "usr/share/doc/liagent/README.md": (git_show("README.md"), 0o644),
+             "usr/share/doc/liagent/DEVICES.md": (git_show("DEVICES.md"), 0o644)}
     for wav in subprocess.run(["git", "ls-files", "samples"], cwd=ROOT, capture_output=True, text=True,
                               check=True).stdout.split():
         files[f"usr/lib/liagent/{wav}"] = (git_show(wav), 0o644)

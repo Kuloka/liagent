@@ -31,6 +31,7 @@ Type `/` for the menu. Ctrl+C stops a reply, Ctrl+D quits.
 | `/hud` `/status` `/wifi` | live dashboard · status snapshot · scan and connect |
 | `/memory` `/learn` `/undo` | remembered facts · cheatsheet and quiz · undo the last file change *or shell command* |
 | `/reflexes` `/mesh` `/wiring` | if-then rules · your other decks · photo check before GPIO (below) |
+| `/devices` | calculators, Arduino / ESP32, LoRa, SMS, MQTT can ask the deck ([DEVICES.md](DEVICES.md)) |
 | `/theme` `/icons` `/fx` `/rain` | colors · language icons (emoji / Nerd Font / tags) · animations · screensaver |
 | `/web` `/discord` | control the deck from your phone or from Discord (below) |
 | `/clear` `/yolo` `/exit` | new chat · run without asking (careful) · quit |
@@ -49,6 +50,9 @@ Type `/` for the menu. Ctrl+C stops a reply, Ctrl+D quits.
 - **Wiring check before GPIO.** Before it first drives a pin, it asks for a photo of the breadboard and checks the
   LED polarity, the resistor and the GND wire. If the wiring is wrong it won't switch the pin on. `/wiring` turns
   this off.
+- **Ask from anything.** A modded calculator, an Arduino with an LCD, an ESP32, a LoRa radio a few km away, a
+  push-button phone over SMS, Home Assistant over MQTT. The answer is fitted to the device's screen: short plain
+  text, wrapped, transliterated to Latin if needed. Wiring and sketches: [DEVICES.md](DEVICES.md).
 - **Deck mesh.** Decks with the same key (`/mesh`) find each other on the network, and you can say "ask the
   garage deck how hot it is". A deck answers others with read-only tools only, unless you turn on trust.
 
@@ -75,6 +79,8 @@ Pure standard library, no extra packages. Same agent, same permission questions,
 | Web UI over Wi-Fi | your home network: ~20–50 m indoors, up to ~100 m outside | nothing extra |
 | Discord | anywhere both have internet | the deck online (home Wi-Fi, phone hotspot or a USB LTE modem) |
 | Web UI over [Tailscale](https://tailscale.com) | anywhere both have internet | Tailscale on the deck and the phone (free): `curl -fsSL https://tailscale.com/install.sh \| sh && sudo tailscale up`, then open `http://<deck's 100.x address>:8765/?t=…` |
+| LoRa radio (RYLR998) | 1–5 km in town, more in line of sight, **no internet** | two modules, see [DEVICES.md](DEVICES.md) |
+| SMS via a GSM modem | anywhere with mobile coverage | a SIM800L / LTE stick on the deck |
 | Deck mesh across places | anywhere, over Tailscale | `/mesh` → *Add a deck by address* with the 100.x address (broadcast discovery only works on one network) |
 
 A few km from home, take Discord or Tailscale. The deck needs internet where it is: home Wi-Fi if it stays

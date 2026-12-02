@@ -24,11 +24,14 @@ import secrets
 import shlex
 import shutil
 import socket
+import socketserver
 import ssl
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
+import unicodedata
 import time
 import urllib.error
 import urllib.parse
@@ -186,6 +189,7 @@ COMMANDS = {
     "/status": "system status",
     "/reflexes": "if-then rules the deck runs by itself",
     "/mesh": "talk to your other decks",
+    "/devices": "calculators, Arduino/ESP32, LoRa, SMS, MQTT",
     "/wiring": "photo check before GPIO writes on/off",
     "/web": "web UI for your phone (same Wi-Fi)",
     "/discord": "control the deck from Discord",
@@ -2462,6 +2466,7 @@ class Agent:
         self.saw_wiring = False   # a photo was taken this session (GPIO safety check)
         self.wiring_asked = set()
         self.preapproved = False  # internal actions (/undo's sudo script) skip the permission menu
+        self.style_hint = None    # set while a small device is asking: short plain answers
         self.client = None
         self.connect()
 
@@ -2644,7 +2649,8 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
 
     # -- llm call --
     def call_llm(self):
-        msgs = [{"role": "system", "content": self.system_prompt()}] + self.trimmed()
+        system = self.system_prompt() + (f"\n\n{self.style_hint}" if self.style_hint else "")
+        msgs = [{"role": "system", "content": system}] + self.trimmed()
         for attempt in range(3):
             try:
                 with Thinking() as th:
@@ -2767,8 +2773,11 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         """Returns (allowed: bool, feedback: str|None)."""
         if self.preapproved or self.cfg.get("auto_approve") or allow_key in self.allowed:
             return True, None
-        if remote() and (REMOTE.hub.origin or "").startswith("peer:") and not self.cfg.get("mesh_trust"):
+        origin = (REMOTE.hub.origin or "") if remote() else ""
+        if origin.startswith("peer:") and not self.cfg.get("mesh_trust"):
             return False, "This deck doesn't run actions for other decks (mesh trust is off). Only read-only tools."
+        if origin.startswith("dev:") and not self.cfg.get("devices_trust"):
+            return False, "Devices only get read-only answers here (device trust is off). Say it can't be done."
         if remote():
             c = REMOTE.hub.ask(title, body, ["Yes", "Always", "No"])
             self.check_stop()
@@ -3270,6 +3279,85 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                       else "off: other decks get read-only answers")
         mesh_listen(cfg)
 
+    def devices_menu(self):
+        cfg = self.cfg
+        devs = cfg.setdefault("devices", [])
+        if not cfg.get("device_key"):
+            cfg["device_key"] = secrets.token_urlsafe(9)
+            save_config(cfg)
+        for d in devs:
+            tool_line(d.get("name") or d["type"], " ".join(f"{k}={v}" for k, v in d.items() if k not in ("name",)),
+                      mark="●")
+        c = choose(["Serial device: calculator via Arduino/ESP32, Bluetooth, Meshtastic, any UART",
+                    "LoRa module (RYLR998 / RYLR896): answers over radio, km away, no internet",
+                    "GSM modem (SIM800L, SIM7600, LTE stick): answers SMS",
+                    "TCP port: netcat, retro computers, microcontrollers",
+                    "MQTT broker: smart home, IoT",
+                    "Show the device key and examples",
+                    f"Let devices run actions (with y/a/n on the device): {'on' if cfg.get('devices_trust') else 'off'}",
+                    "Remove a device", "Start the gateways now (ctrl+c stops)"],
+                   title=f"Devices · {len(devs)} set up · they run with /web, liagent --serve or the service")
+        if c is None:
+            return
+        if c in (0, 1, 2):
+            ports = serial_ports()
+            if ports:
+                i = choose(ports + ["Type a port name"], title="Port")
+                if i is None:
+                    return
+                port = ports[i] if i < len(ports) else text_input("port (e.g. /dev/ttyUSB0, COM3)")
+            else:
+                port = text_input("port (nothing detected; e.g. /dev/ttyUSB0, /dev/serial0, COM3)")
+            if not port:
+                return
+            b = choose([str(x) for x in SERIAL_BAUDS], title="Speed (baud) · RYLR and SIM800 use 115200")
+            if b is None:
+                return
+            d = {"type": "serial", "port": port, "baud": SERIAL_BAUDS[b], "mode": ("line", "lora", "sms")[c]}
+            if c == 0:
+                d["width"] = int(text_input("screen width in characters (0 = no wrapping; TI-84: 16, Casio: 21)",
+                                            default="0") or 0)
+                d["ascii"] = choose(["Latin letters only (most calculators)", "Any characters"], title="Screen") == 0
+                d["end"] = text_input("line that ends each answer (empty = none)", default=".")
+            elif c == 1:
+                d["allow"] = [a for a in re.split(r"[,\s]+", text_input("allowed LoRa addresses, comma separated "
+                                                                        "(empty = any)") or "") if a]
+                d["pin"] = text_input("PIN the sender writes before each question (recommended, empty = none)")
+            else:
+                nums = text_input("phone numbers allowed to ask, comma separated (+7999…)")
+                d["allow"] = [n for n in re.split(r"[,\s]+", nums or "") if n]
+                if not d["allow"]:
+                    tool_out("no numbers: nothing would be answered", style=WARN)
+                    return
+            d["name"] = text_input("name", default=("calc", "lora", "sms")[c]) or ("calc", "lora", "sms")[c]
+            devs.append(d)
+        elif c == 3:
+            devs.append({"type": "tcp", "name": "tcp", "port": int(text_input("port", default="8767") or 8767)})
+        elif c == 4:
+            url = text_input("broker (mqtt://user:pass@host:1883 or mqtts://…)")
+            if not url:
+                return
+            devs.append({"type": "mqtt", "name": "mqtt", "url": url,
+                         "topic": text_input("topic", default=f"liagent/{secrets.token_hex(3)}")})
+        elif c == 5:
+            ip, port = lan_ips()[0], cfg.get("web_port", 8765)
+            tcp = next((d.get("port", 8767) for d in devs if d["type"] == "tcp"), 8767)
+            tool_line("device key", cfg["device_key"], mark="◆", style=ACCENT)
+            tool_out(f"HTTP  curl 'http://{ip}:{port}/ask?k={cfg['device_key']}&w=16&a=1&q=2%2B2*3'\n"
+                     f"TCP   nc {ip} {tcp}   → type the key, then questions\n"
+                     "      w = screen width, a=1 = Latin letters only, n = max characters\n"
+                     "      wiring and Arduino / ESP32 sketches: DEVICES.md", max_lines=8)
+        elif c == 6:
+            cfg["devices_trust"] = not cfg.get("devices_trust")
+        elif c == 7 and devs:
+            i = choose([f"{d.get('name')} · {d['type']}" for d in devs], title="Remove which?")
+            if i is not None:
+                devs.pop(i)
+        elif c == 8:
+            save_config(cfg)
+            return serve(self, web_port=cfg.get("web_port", 8765))
+        save_config(cfg)
+
     # -- slash commands --
     def pick_model(self):
         ids = []
@@ -3329,6 +3417,8 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             self.reflex_menu()
         elif cmd == "mesh":
             self.mesh_menu()
+        elif cmd == "devices":
+            self.devices_menu()
         elif cmd == "wiring":
             self.cfg["wiring_check"] = not self.cfg.get("wiring_check", True)
             save_config(self.cfg)
@@ -3433,6 +3523,7 @@ class Hub:
         self.sampler = Sampler()
         self.started = time.time()
         self.clients = 0            # open web UI pages
+        self.convos = {}            # origin -> messages, for other decks and devices
         self.shots = {}             # capture id -> {"done": Event, "jpeg": bytes|None}
 
     @property
@@ -3445,7 +3536,7 @@ class Hub:
             ev = dict(data, kind=kind, id=self.seq, origin=self.origin)
             self.log.append(ev)
             self.cond.notify_all()
-        for f in self.fronts:
+        for f in list(self.fronts):
             try:
                 f.on_event(ev)
             except Exception as e:
@@ -3524,20 +3615,31 @@ class Hub:
                 return
             time.sleep(5)
 
-    def peer(self, sender, text, timeout=230):
+    def peer(self, sender, text):
         """A question from another deck: run it as a turn and return the reply text."""
-        start = self.seq
-        if not self.run(text, f"peer:{sender}", f"deck {sender}"):
+        return self.request(f"peer:{sender}", f"deck {sender}", text)
+
+    def request(self, origin, who, text, style=None, timeout=240):
+        """Run a turn and wait for it. Returns the reply text, or None if a turn is already running."""
+        last = self.seq
+        if not self.run(text, origin, who, style):
             return None
         end, replies = time.monotonic() + timeout, []
         while time.monotonic() < end:
-            evs = [e for e in self.events_after(start, 2) if e.get("origin") == f"peer:{sender}"]
-            replies = [e["text"] for e in evs if e["kind"] in ("say", "error")]
-            if any(e["kind"] == "done" for e in evs):
-                break
-        return "\n\n".join(replies) or "(no reply)"
+            evs = self.events_after(last, 2)
+            if evs:
+                last = evs[-1]["id"]
+            for e in evs:
+                if e.get("origin") != origin:
+                    continue
+                if e["kind"] in ("say", "error"):
+                    replies.append(e["text"])
+                elif e["kind"] == "done":
+                    return "\n\n".join(replies) or "(no reply)"
+        self.stop()
+        return "\n\n".join(replies) or "(timed out)"
 
-    def run(self, text, origin, who=""):
+    def run(self, text, origin, who="", style=None):
         """Start a turn in the background. False if one is already running."""
         text = text.strip()[:8000]
         if not text or not self.lock.acquire(blocking=False):
@@ -3546,10 +3648,11 @@ class Hub:
         def work():
             REMOTE.hub, self.origin = self, origin
             self.agent.stop.clear()
-            # another deck's question gets its own short conversation, not the user's chat
-            saved = self.agent.messages if origin.startswith("peer:") else None
+            # other decks and devices get their own short conversation each, not the user's chat
+            saved = self.agent.messages if origin.startswith(("peer:", "dev:")) else None
             if saved is not None:
-                self.agent.messages = []
+                self.agent.messages = self.convos.setdefault(origin, [])[-20:]
+            self.agent.style_hint = style
             try:
                 self.publish("user", text=text, who=who)
                 src = who or origin.split(":")[0]
@@ -3558,7 +3661,9 @@ class Hub:
             except Exception as e:
                 fail(f"[red]✗ {type(e).__name__}:[/] {escape(str(e))}")
             finally:
+                self.agent.style_hint = None
                 if saved is not None:
+                    self.convos[origin] = self.agent.messages[-20:]
                     self.agent.messages = saved
                 self.publish("done")
                 self.origin = REMOTE.hub = None
@@ -3828,6 +3933,8 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
         q = urllib.parse.parse_qs(u.query)
+        if u.path == "/ask":
+            return self.device_ask(q, "")
         if u.path == "/" and q.get("t") and hmac.compare_digest(q["t"][0], self.token):
             return self._send(303, extra=[("Location", "/"), (
                 "Set-Cookie", f"liagent={self.token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000")])
@@ -3870,8 +3977,12 @@ class WebHandler(http.server.BaseHTTPRequestHandler):
             pass
 
     def do_POST(self):
-        if urllib.parse.urlsplit(self.path).path == "/api/peer":
+        u = urllib.parse.urlsplit(self.path)
+        if u.path == "/api/peer":
             return self.peer()
+        if u.path == "/ask":
+            n = int(self.headers.get("Content-Length") or 0)
+            return self.device_ask(urllib.parse.parse_qs(u.query), self.rfile.read(min(n, 8192)).decode("utf-8", "replace"))
         # the custom header can't be sent cross-site without a CORS preflight we never answer: no CSRF
         if not self._authed() or self.headers.get("X-Liagent") != "1":
             return self._send(401, "{}")
@@ -3922,6 +4033,28 @@ def _peer(self):
 
 
 WebHandler.peer = _peer
+
+
+def _device_ask(self, q, body):
+    """/ask?q=...&k=KEY[&w=16&a=1&n=200] → the answer as plain text. For ESP32/ESP8266 and other gadgets."""
+    key = self.hub.agent.cfg.get("device_key")
+    given = (q.get("k") or [self.headers.get("X-Liagent-Key", "")])[0]
+    if not key or not hmac.compare_digest(given, key):
+        return self._send(401, "wrong key\n", "text/plain; charset=utf-8")
+    text = (q.get("q") or [body])[0].strip()
+    if not text:
+        return self._send(400, "empty question\n", "text/plain; charset=utf-8")
+    conf = {"name": (q.get("name") or ["http"])[0][:30], "type": "http", "width": int((q.get("w") or ["0"])[0] or 0),
+            "ascii": (q.get("a") or ["0"])[0] == "1", "limit": int((q.get("n") or ["0"])[0] or 0)}
+    reply = self.hub.request(f"dev:http-{conf['name']}", conf["name"], text, device_style(conf))
+    if reply is None:
+        return self._send(409, "BUSY\n", "text/plain; charset=utf-8")
+    enc = "ascii" if conf["ascii"] else "utf-8"
+    out = fit(reply, conf["width"], conf["ascii"], conf["limit"]) + "\n"
+    self._send(200, out.encode(enc, "replace"), f"text/plain; charset={enc}")
+
+
+WebHandler.device_ask = _device_ask
 
 
 class WebServer(http.server.ThreadingHTTPServer):
@@ -4298,6 +4431,411 @@ def discord_setup(cfg, reset=False):
     return True
 
 
+# ── devices: calculators, microcontrollers, radios, SMS ──
+# Anything that can send a line of text can ask the deck: a serial port (USB, GPIO UART, Bluetooth rfcomm), a
+# LoRa module or GSM modem on that port, a raw TCP socket, an HTTP GET, or MQTT. Answers are fitted to the
+# device: plain text, wrapped to its screen, ASCII if it can't show more. Devices get read-only tools unless
+# "devices_trust" is on; then permission questions go to the device itself (y / a / n).
+
+TRANSLIT = dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+                    "a b v g d e e zh z i y k l m n o p r s t u f h ts ch sh sch _ y _ e yu ya".split()))
+SERIAL_BAUDS = [9600, 115200, 57600, 38400, 19200, 4800, 2400]
+
+
+def to_ascii(s):
+    for a, b in (("°C", "C"), ("°", " deg"), ("—", "-"), ("–", "-"), ("…", "..."), ("→", "->"), ("·", "-"), ("×", "x"),
+                 ("≈", "~"), ("≤", "<="), ("≥", ">="), ("«", '"'), ("»", '"'), ("№", "No")):
+        s = s.replace(a, b)
+    out = []
+    for ch in s:
+        t = TRANSLIT.get(ch.lower())
+        out.append(ch if t is None else "" if t == "_" else t.capitalize() if ch != ch.lower() else t)
+    return unicodedata.normalize("NFKD", "".join(out)).encode("ascii", "ignore").decode()
+
+
+def fit(text, width=0, ascii_only=False, limit=0):
+    """Make a reply readable on a small screen."""
+    t = re.sub(r"```\w*\n?", "", text)
+    t = re.sub(r"\*\*|__|`|^#+\s*", "", t, flags=re.M)
+    t = re.sub(r"^\s*[-*•]\s+", "- ", t, flags=re.M)
+    t = re.sub(r"\n\s*\n+", "\n", t).strip()
+    if ascii_only:
+        t = to_ascii(t)
+    if width:
+        t = "\n".join(w for line in t.split("\n") for w in (textwrap.wrap(line, width) or [""]))
+    if limit and len(t) > limit:
+        t = t[:max(1, limit - 2)].rstrip() + ".."
+    return t
+
+
+def device_style(conf):
+    limit = int(conf.get("limit") or 0) or (int(conf.get("width") or 0) * 8) or 400
+    return (f"IMPORTANT: this request comes from a small device ({conf.get('name', 'device')}, "
+            f"{conf.get('type', '')} link). Reply in at most {limit} characters of plain text: no markdown, no "
+            "lists unless asked, no preamble. Answer in the user's language as usual (the link transliterates "
+            "it if the screen needs that).")
+
+
+class DeviceLink:
+    """One device conversation over a line-based byte stream (serial port or TCP connection)."""
+
+    def __init__(self, hub, conf, write, origin=None):
+        self.hub, self.conf, self.write_raw = hub, conf, write
+        self.origin = origin or f"dev:{conf.get('name', 'device')}"
+        self.pending, self.buf = None, b""
+
+    def write(self, text):
+        enc = "ascii" if self.conf.get("ascii") else "utf-8"
+        self.write_raw(text.encode(enc, "replace"))
+
+    def send(self, text, *_):
+        c = self.conf
+        body = fit(text, int(c.get("width") or 0), bool(c.get("ascii")), int(c.get("limit") or 0))
+        end = c.get("end", ".")
+        self.write(body.replace("\n", "\r\n") + "\r\n" + (end + "\r\n" if end else ""))
+
+    def feed(self, data):
+        """Bytes in → complete lines handled."""
+        self.buf += data
+        while True:
+            m = re.search(rb"\r\n|\n|\r", self.buf)
+            if not m:
+                if len(self.buf) > 4096:
+                    self.buf = b""
+                return
+            line, self.buf = self.buf[:m.start()], self.buf[m.end():]
+            self.line(line.decode("utf-8", "replace").strip())
+
+    def on_event(self, ev):
+        if ev.get("origin") == self.origin and ev["kind"] == "ask":
+            self.pending = ev["ask"]
+            self.send(f"ALLOW? {ev['title']}: {ev['body'][:100]} (y/a/n)")
+
+    def line(self, text, sender=None):
+        if not text:
+            return
+        if self.pending:
+            self.hub.answer(self.pending, {"y": 0, "a": 1}.get(text[:1].lower(), 2))
+            self.pending = None
+            return
+        if text.lower() in ("stop", "/stop"):
+            self.hub.stop()
+            return
+        threading.Thread(target=self.ask, args=(text, sender), daemon=True).start()
+
+    def ask(self, text, sender=None):
+        origin = f"{self.origin}:{sender}" if sender else self.origin
+        reply = self.hub.request(origin, self.conf.get("name", "device"), text, device_style(self.conf))
+        self.send("BUSY, try again in a minute" if reply is None else reply, sender)
+
+
+class LoraLink(DeviceLink):
+    """REYAX RYLR998 / RYLR896 and similar AT-command LoRa modules: +RCV=addr,len,data,rssi,snr in,
+    AT+SEND=addr,len,data out. Optional allow-list of addresses and a PIN in front of each message."""
+
+    def line(self, text, sender=None):
+        m = re.match(r"\+RCV=(\d+),(\d+),(.*),(-?\d+),(-?\d+)$", text)
+        if not m:
+            return  # +OK, +READY, +ERR
+        addr, data = m.group(1), m.group(3)
+        allow, pin = self.conf.get("allow") or [], self.conf.get("pin")
+        if allow and addr not in allow:
+            return
+        if pin:
+            if not data.startswith(pin + " "):
+                return
+            data = data[len(pin) + 1:]
+        DeviceLink.line(self, data.strip(), addr)
+
+    def send(self, text, addr=None):
+        if addr is None:
+            return
+        body = fit(text, 0, True, int(self.conf.get("limit") or 480))
+        for i in range(0, len(body), 200):  # the module takes up to 240 bytes per packet
+            part = body[i:i + 200].replace("\n", " ")
+            self.write(f"AT+SEND={addr},{len(part.encode())},{part}\r\n")
+            time.sleep(1.5)  # airtime
+
+
+class SmsLink(DeviceLink):
+    """GSM modems (SIM800L, SIM7600, USB LTE sticks) in text mode: answers SMS from allowed numbers."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.sender = None
+        self.lock = threading.Lock()
+
+    def start(self):
+        for cmd in ("AT", "ATE0", "AT+CMGF=1", 'AT+CSCS="GSM"', "AT+CNMI=2,2,0,0,0"):
+            self.write(cmd + "\r")
+            time.sleep(0.5)
+
+    def line(self, text, sender=None):
+        m = re.match(r'\+CMT:\s*"([^"]+)"', text)
+        if m:
+            self.sender = m.group(1)
+            return
+        if self.sender and text and not text.startswith(("OK", "+", "AT", ">")):
+            num, self.sender = self.sender, None
+            allow = [re.sub(r"\D", "", a) for a in self.conf.get("allow") or []]
+            if re.sub(r"\D", "", num) not in allow:
+                console.print(Text(f"  sms from {num} ignored (not in the allow list)", style=FAINT))
+                return
+            DeviceLink.line(self, text, num)
+
+    def send(self, text, num=None):
+        if not num:
+            return
+        body = fit(text, 0, True, int(self.conf.get("limit") or 459))
+        with self.lock:
+            for i in range(0, len(body), 153):
+                self.write(f'AT+CMGS="{num}"\r')
+                time.sleep(0.8)
+                self.write(body[i:i + 153] + "\x1a")
+                time.sleep(4)
+
+
+def serial_ports():
+    if IS_WIN:
+        try:
+            import winreg
+            k = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DEVICEMAP\SERIALCOMM")
+            return sorted(winreg.EnumValue(k, i)[1] for i in range(winreg.QueryInfoKey(k)[1]))
+        except OSError:
+            return []
+    pats = ("ttyUSB*", "ttyACM*", "serial*", "ttyAMA*", "rfcomm*", "ttyS0")
+    return sorted({str(p) for pat in pats for p in Path("/dev").glob(pat)})
+
+
+def open_serial(port, baud):
+    """Raw 8N1 serial port without pyserial. Returns (read() -> bytes, write(bytes), close())."""
+    if IS_WIN:
+        subprocess.run(f"mode {port}: BAUD={baud} PARITY=n DATA=8 STOP=1 to=off dtr=on rts=on", shell=True,
+                       capture_output=True)
+        f = open(rf"\\.\{port}", "r+b", buffering=0)
+        return (lambda: f.read(1)), f.write, f.close
+    import termios
+    import tty
+    fd = os.open(port, os.O_RDWR | os.O_NOCTTY)
+    tty.setraw(fd)
+    a = termios.tcgetattr(fd)
+    a[4] = a[5] = getattr(termios, f"B{baud}")
+    a[2] |= termios.CLOCAL | termios.CREAD
+    a[6][termios.VMIN], a[6][termios.VTIME] = 1, 0
+    termios.tcsetattr(fd, termios.TCSANOW, a)
+    return (lambda: os.read(fd, 256)), (lambda b: os.write(fd, b)), (lambda: os.close(fd))
+
+
+class SerialGateway:
+    def __init__(self, hub, conf):
+        self.hub, self.conf, self.alive, self.close = hub, conf, True, None
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        c, warned = self.conf, False
+        while self.alive:
+            try:
+                read, write, self.close = open_serial(c["port"], int(c.get("baud", 9600)))
+                cls = {"lora": LoraLink, "sms": SmsLink}.get(c.get("mode"), DeviceLink)
+                link = cls(self.hub, c, write)
+                self.hub.fronts.append(link)
+                tool_line("device", f"{c.get('name')} on {c['port']} ({c.get('mode', 'line')})", mark="●", style="green")
+                warned = False
+                if isinstance(link, SmsLink):
+                    link.start()
+                try:
+                    while self.alive:
+                        data = read()
+                        if not data:
+                            raise OSError("port closed")
+                        link.feed(data)
+                finally:
+                    self.hub.fronts.remove(link)
+                    self.close()
+            except (OSError, ValueError, AttributeError) as e:
+                if self.alive and not warned:
+                    tool_line("device", f"{c.get('name')}: {c['port']} — {e}; retrying every 5 s", mark="○",
+                              style=FAINT)
+                    warned = True
+            time.sleep(5)
+
+    def shutdown(self):
+        self.alive = False
+        if self.close:
+            try:
+                self.close()
+            except OSError:
+                pass
+
+
+class TcpGateway:
+    """Line protocol over TCP: `nc deck 8767`, then the device key on the first line, then questions."""
+
+    def __init__(self, hub, conf):
+        hub_, key = hub, hub.agent.cfg.get("device_key", "")
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                sock, ip = self.request, self.client_address[0]
+                sock.sendall(b"liagent: send the device key\r\n")
+                first = self.rfile.readline(200).decode(errors="replace").strip()
+                if not key or not hmac.compare_digest(re.sub(r"^AUTH ", "", first).strip(), key):
+                    sock.sendall(b"wrong key\r\n")
+                    return
+                c = dict(conf, name=conf.get("name") or f"tcp-{ip}")
+                link = DeviceLink(hub_, c, sock.sendall, origin=f"dev:tcp-{ip}-{self.client_address[1]}")
+                hub_.fronts.append(link)
+                sock.sendall(b"ok, ask away\r\n")
+                try:
+                    while True:
+                        data = sock.recv(256)
+                        if not data:
+                            return
+                        link.feed(data)
+                except OSError:
+                    pass
+                finally:
+                    hub_.fronts.remove(link)
+
+        class Server(socketserver.ThreadingTCPServer):
+            daemon_threads, allow_reuse_address = True, not IS_WIN
+
+        self.srv = Server(("0.0.0.0", int(conf.get("port", 8767))), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    def shutdown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+class MqttGateway:
+    """Minimal MQTT 3.1.1 client (QoS 0): questions on <topic>/ask, answers on <topic>/answer.
+    A payload can be plain text, or JSON {"q": "...", "reply_to": "topic", "width": 16, "ascii": true}."""
+
+    def __init__(self, hub, conf):
+        self.hub, self.conf, self.alive, self.sock = hub, conf, True, None
+        self.wlock = threading.Lock()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def pkt(self, t, body=b""):
+        n, rl = len(body), b""
+        while True:
+            b, n = n % 128, n // 128
+            rl += bytes([b | (0x80 if n else 0)])
+            if not n:
+                break
+        with self.wlock:
+            self.sock.sendall(bytes([t]) + rl + body)
+
+    def read_pkt(self, f):
+        h = f.read(1)
+        if not h:
+            raise OSError("broker closed the connection")
+        n, mult = 0, 1
+        while True:
+            b = f.read(1)[0]
+            n += (b & 0x7F) * mult
+            mult *= 128
+            if not b & 0x80:
+                break
+        return h[0], f.read(n)
+
+    def run(self):
+        while self.alive:
+            try:
+                self.session()
+            except (OSError, ValueError, IndexError) as e:
+                if self.alive:
+                    tool_line("mqtt", f"{e} — reconnecting in 10 s", mark="○", style=FAINT)
+            time.sleep(10)
+
+    def session(self):
+        u = urllib.parse.urlsplit(self.conf["url"])
+        tls = u.scheme in ("mqtts", "ssl")
+        raw = socket.create_connection((u.hostname, u.port or (8883 if tls else 1883)), timeout=90)
+        self.sock = ssl.create_default_context().wrap_socket(raw, server_hostname=u.hostname) if tls else raw
+        f = self.sock.makefile("rb")
+        s = lambda x: len(x).to_bytes(2, "big") + x  # noqa: E731
+        user, pw = (urllib.parse.unquote(u.username or "")).encode(), (urllib.parse.unquote(u.password or "")).encode()
+        flags = 0x02 | (0x80 if user else 0) | (0x40 if pw else 0)
+        cid = f"liagent-{uuid.uuid4().hex[:8]}".encode()
+        self.pkt(0x10, s(b"MQTT") + bytes([4, flags]) + (60).to_bytes(2, "big") + s(cid) +
+                 (s(user) if user else b"") + (s(pw) if pw else b""))
+        t, body = self.read_pkt(f)
+        if t >> 4 != 2 or body[1] != 0:
+            raise OSError(f"broker refused the connection (code {body[1] if len(body) > 1 else '?'})")
+        base = self.conf.get("topic", "liagent").rstrip("/")
+        self.pkt(0x82, (1).to_bytes(2, "big") + s(f"{base}/ask".encode()) + b"\x00")
+        tool_line("mqtt", f"{u.hostname} · {base}/ask → {base}/answer", mark="●", style="green")
+        stop = threading.Event()
+
+        def ping():
+            while not stop.wait(30):
+                try:
+                    self.pkt(0xC0)
+                except OSError:
+                    return
+
+        threading.Thread(target=ping, daemon=True).start()
+        try:
+            while self.alive:
+                t, body = self.read_pkt(f)
+                if t >> 4 != 3:
+                    continue
+                tl = int.from_bytes(body[:2], "big")
+                i = 2 + tl + (2 if (t >> 1) & 3 else 0)
+                if (t >> 1) & 3 == 1:
+                    self.pkt(0x40, body[2 + tl:i])  # PUBACK
+                threading.Thread(target=self.handle, args=(body[i:].decode("utf-8", "replace"), base),
+                                 daemon=True).start()
+        finally:
+            stop.set()
+            self.sock.close()
+
+    def handle(self, payload, base):
+        conf, q, reply_to = dict(self.conf), payload.strip(), f"{base}/answer"
+        if q.startswith("{"):
+            try:
+                j = json.loads(q)
+                q, reply_to = str(j.get("q", "")), j.get("reply_to") or reply_to
+                conf.update({k: j[k] for k in ("width", "ascii", "limit") if k in j})
+            except ValueError:
+                pass
+        if not q:
+            return
+        reply = self.hub.request(f"dev:mqtt-{conf.get('name', 'mqtt')}", "mqtt", q, device_style(conf))
+        text = fit(reply or "BUSY", int(conf.get("width") or 0), bool(conf.get("ascii")), int(conf.get("limit") or 0))
+        s = lambda x: len(x).to_bytes(2, "big") + x  # noqa: E731
+        self.pkt(0x30, s(reply_to.encode()) + text.encode())
+
+    def shutdown(self):
+        self.alive = False
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+
+def start_devices(hub, cfg):
+    """Start every configured gateway. Returns (objects with shutdown(), summary lines)."""
+    running, rows = [], []
+    for d in cfg.get("devices", []):
+        try:
+            if d.get("type") == "serial":
+                running.append(SerialGateway(hub, d))
+                rows.append(f"{d.get('name')}: {d['port']} {d.get('mode', 'line')}")
+            elif d.get("type") == "tcp":
+                running.append(TcpGateway(hub, d))
+                rows.append(f"tcp :{d.get('port', 8767)}")
+            elif d.get("type") == "mqtt":
+                running.append(MqttGateway(hub, d))
+                rows.append(f"mqtt {urllib.parse.urlsplit(d['url']).hostname} {d.get('topic')}")
+        except (OSError, KeyError, ValueError) as e:
+            fail(f"[red]✗ device {escape(str(d.get('name') or d.get('type')))}:[/] {escape(str(e))}")
+    return running, rows
+
+
 def serve(agent, web_port=None, discord=False):
     """Run the web UI and/or the Discord bot until ctrl+c. The terminal shows everything they do."""
     hub, srv, bot = Hub(agent), None, None
@@ -4322,6 +4860,11 @@ def serve(agent, web_port=None, discord=False):
                                    f"&permissions={DISCORD_PERMS}"))
             rows.append(("pair", Text.assemble("DM the bot ", (bot.code, f"bold {WARN}"),
                                                (f"  ({len(bot.users)} paired)" if bot.users else "", FAINT))))
+    devices, dev_rows = start_devices(hub, agent.cfg)
+    if dev_rows:
+        rows.append(("devices", " · ".join(dev_rows)))
+    if srv and agent.cfg.get("device_key"):
+        rows.append(("http", f"{urls[0].split('/?')[0]}/ask?k=…&q=…  (key: /devices)"))
     if not rows:
         return
     old_out = dict(REFLEX_OUT)
@@ -4354,6 +4897,8 @@ def serve(agent, web_port=None, discord=False):
     finally:
         REFLEX_OUT.update(old_out)
         mesh_stop.set()
+        for d in devices:
+            d.shutdown()
         agent.stop.set()
         if bot:
             bot.alive = False
@@ -4545,7 +5090,7 @@ def main():
                       "liagent --key [name]    set an API key (default: groq), hidden input\n"
                       "liagent --web [port]    web UI for your phone (default port 8765)\n"
                       "liagent --discord       Discord bot (first run asks for the token; 'reset' for a new one)\n"
-                      "liagent --serve         web UI + Discord bot (if set up), no chat in the terminal\n"
+                      "liagent --serve [port]  web UI + Discord + devices (if set up), no chat in the terminal\n"
                       "liagent --service       run --serve in the background from boot (systemd)\n"
                       f"providers: {', '.join(PROVIDERS)}", markup=False, soft_wrap=True)
         return
@@ -4569,7 +5114,7 @@ def main():
             discord_setup(cfg, reset=True)
         agent = Agent()
         welcome(agent)
-        port = int(rest[0]) if mode == "--web" and rest[:1] and rest[0].isdigit() else cfg.get("web_port", 8765)
+        port = int(rest[0]) if mode in ("--web", "--serve") and rest[:1] and rest[0].isdigit() else cfg.get("web_port", 8765)
         ReflexEngine()
         mesh_listen(agent.cfg)
         serve(agent, web_port=port if mode in ("--web", "--serve") else None,
