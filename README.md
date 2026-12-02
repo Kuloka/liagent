@@ -3,7 +3,7 @@
 # liagent
 
 Terminal AI agent for Raspberry Pi cyberdecks. Runs on **every Pi** (Zero … 5, 32/64-bit) with Raspberry Pi OS, Kali or any Debian: one Python file,
-**zero dependencies** (standard library only), ~330 KB installed. Also runs on Windows for testing.
+**zero dependencies** (standard library only), ~370 KB installed. Also runs on Windows for testing.
 
 > This is the **zero-dependency edition** (`zero-deps` branch). The main edition on `main` uses rich +
 > prompt_toolkit for the terminal UI and is otherwise the same.
