@@ -44,7 +44,7 @@ from pathlib import Path
 
 
 NAME = "liagent"
-VERSION = "0.9.3-zero"  # the zero-dependency edition; main has the rich + prompt_toolkit one
+VERSION = "0.9.4-zero"  # the zero-dependency edition; main has the rich + prompt_toolkit one
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -1676,15 +1676,82 @@ def text_input(label, default="", password=False):
         return None
 
 
+KEY_HELP = {  # what to click on the key page
+    "groq": "sign in (Google / GitHub works) → Create API Key → copy",
+    "cerebras": "sign in → API Keys → copy the key",
+    "gemini": "sign in with Google → Create API key → copy",
+    "openrouter": "sign in → Create Key → copy (models ending in :free cost nothing)",
+    "pollinations": "sign in → create a key → copy",
+    "coarena": "sign in → accept the Model API terms → Create key → copy (free, no card)",
+    "mistral": "sign in → choose the free Experiment plan → Create new key → copy",
+    "openai": "sign in → add billing → Create new secret key → copy",
+    "deepseek": "sign in → top up a little → Create new API key → copy",
+}
+
+
+def can_open_browser():
+    if IS_WIN or sys.platform == "darwin":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and not os.environ.get("SSH_TTY")
+
+
+def open_page(url):
+    """Open a page for the user when there's a desktop; over SSH just show it."""
+    if can_open_browser():
+        try:
+            import webbrowser
+            if webbrowser.open(url):
+                tool_out("opened in your browser")
+        except Exception:
+            pass
+
+
+def freellmapi_ready(cfg):
+    """FreeLLMAPI is a router you run yourself; its key only exists once it's installed. Explain if it isn't."""
+    base = (cfg.get("base_urls", {}).get("freellmapi") or PROVIDERS["freellmapi"]["base_url"]).rstrip("/")
+    try:
+        urllib.request.urlopen(base + "/models", timeout=3).close()
+        up = True
+    except urllib.error.HTTPError:
+        up = True  # it answered (401 without a key): the router is running
+    except (urllib.error.URLError, OSError, ValueError):
+        up = False
+    dash = re.sub(r"/v1$", "", base)
+    if up:
+        console.print(Text.assemble(("  your router is running · its dashboard: ", FAINT), (dash, GLOW)))
+        tool_out("dashboard → Keys: add keys of free providers (Groq, Gemini…), then copy the unified key "
+                 "shown at the top of that page and paste it below")
+        open_page(dash)
+        return True
+    console.print(Panel(Text.assemble(
+        ("FreeLLMAPI isn't running at ", ""), (base, WARN), (".\n", ""),
+        ("It's a separate app that pools free AI providers. Its key comes from the app itself:\n\n", DIM),
+        ("1. ", ACCENT), "install it: Windows/macOS app or Docker\n",
+        ("   ", ""), ("https://github.com/tashfeenahmed/freellmapi", GLOW), "\n",
+        ("2. ", ACCENT), "open http://localhost:3001 → Keys → add keys of free providers\n",
+        ("3. ", ACCENT), "copy the unified key (top of Keys), then /provider → freellmapi\n\n",
+        ("Simpler: pick groq, cerebras or gemini directly; liagent's own /fallback switches "
+         "between them when one hits its limit.", DIM)),
+        title="FreeLLMAPI", border_style=BORDER, box=box.ROUNDED, expand=False))
+    return False
+
+
 def prompt_key(cfg, provider):
     """Ask for an API key with hidden input and save it. Returns True if saved."""
     p = PROVIDERS[provider]
     if not p["env_key"]:
         console.print(f"[{DIM}]This provider needs no key.[/]")
         return False
-    if p["key_url"]:
+    if provider == "freellmapi":
+        if not freellmapi_ready(cfg):
+            return False
+    elif p["key_url"]:
         console.print(Text.assemble(("  get a key: ", FAINT), (p["key_url"], GLOW)))
-    key = text_input(f"{provider} API key", password=True)
+        if provider in KEY_HELP:
+            tool_out(KEY_HELP[provider])
+        open_page(p["key_url"])
+    key = text_input("unified key from the router" if provider == "freellmapi" else f"{provider} API key (paste, hidden)",
+                     password=True)
     if not key:
         console.print(f"[{WARN}]Empty — nothing saved.[/]")
         return False
