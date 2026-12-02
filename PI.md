@@ -10,7 +10,7 @@ sudo apt install ./liagent_all.deb
 liagent --key
 liagent
 ```
-`liagent --key` asks for your Groq key once (free at https://console.groq.com/keys). Over SSH, just paste it.
+`liagent --key` shows the providers: pick one and paste its key (Groq is free: https://console.groq.com/keys), or pick Ollama to run offline. Over SSH, just paste it.
 
 **Kali:** the package sets up GPIO access and adds you to the `gpio` group. **Log in again once** for GPIO.
 Inside liagent, the first command that needs `sudo` asks for your password in a hidden field. It stays in
