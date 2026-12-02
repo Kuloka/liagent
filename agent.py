@@ -74,6 +74,8 @@ PROVIDERS = {
                  "https://aistudio.google.com/apikey", "free tier, Google"),
     "openrouter": _p("https://openrouter.ai/api/v1", "openai/gpt-oss-120b", "OPENROUTER_API_KEY",
                      "https://openrouter.ai/keys", "hundreds of models, some free"),
+    "pollinations": _p("https://gen.pollinations.ai/v1", "openai", "POLLINATIONS_API_KEY",
+                       "https://enter.pollinations.ai/keys", "many models behind one key"),
     "mistral": _p("https://api.mistral.ai/v1", "mistral-small-latest", "MISTRAL_API_KEY",
                   "https://console.mistral.ai/api-keys", "free tier, EU"),
     "openai": _p("https://api.openai.com/v1", "gpt-5-mini", "OPENAI_API_KEY",
@@ -3502,7 +3504,7 @@ class Agent:
         """Provider → (base URL) → key → model, all inside the terminal."""
         names = list(PROVIDERS)
         if name not in PROVIDERS:
-            opts = [f"{n:<11} {PROVIDERS[n]['about']}" + ("   ✓ key" if PROVIDERS[n]["env_key"] and self.key_for(n)
+            opts = [f"{n:<13} {PROVIDERS[n]['about']}" + ("   ✓ key" if PROVIDERS[n]["env_key"] and self.key_for(n)
                                                          else "") for n in names]
             c = choose(opts, title="Provider", start=names.index(self.provider))
             if c is None:

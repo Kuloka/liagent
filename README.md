@@ -12,7 +12,7 @@ Terminal AI agent for Raspberry Pi cyberdecks. Runs on **every Pi** (Zero … 5,
 status · opens apps, files and URLs · GPIO · Wi-Fi · voice in and out · remembers facts about your deck ·
 saves every command it runs into a cheatsheet and quizzes you on it · a web UI for your phone and a Discord bot.
 
-**Brain:** any OpenAI-compatible provider: Groq (default, free key), Cerebras, Gemini, OpenRouter, Mistral,
+**Brain:** any OpenAI-compatible provider: Groq (default, free key), Cerebras, Gemini, OpenRouter, Pollinations, Mistral,
 OpenAI, DeepSeek, a custom URL, or Ollama offline.
 
 ## Install
