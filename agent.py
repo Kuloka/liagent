@@ -59,7 +59,7 @@ from rich.table import Table
 from rich.text import Text
 
 NAME = "liagent"
-VERSION = "0.9.4"
+VERSION = "0.9.5"
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -99,7 +99,7 @@ PROVIDERS = {
                  "https://platform.openai.com/api-keys", "paid"),
     "deepseek": _p("https://api.deepseek.com/v1", "deepseek-chat", "DEEPSEEK_API_KEY",
                    "https://platform.deepseek.com/api_keys", "paid, cheap"),
-    "freellmapi": _p("http://localhost:3001/v1", "auto", "FREELLMAPI_API_KEY", "http://localhost:3001",
+    "freellmapi": _p("http://127.0.0.1:31415/v1", "auto", "FREELLMAPI_API_KEY", "http://localhost:3001",
                      "your FreeLLMAPI router: 80+ free providers"),
     "ollama": _p("http://localhost:11434/v1", "qwen2.5:3b", None, None, "local, works offline"),
     "custom": _p(None, "", "CUSTOM_API_KEY", None, "any OpenAI-compatible URL"),
@@ -711,30 +711,41 @@ def open_page(url):
             pass
 
 
+FREELLMAPI_URLS = ("http://127.0.0.1:31415/v1",  # the desktop app (tray)
+                   "http://localhost:3001/v1")    # Docker / the server install
+
+
+def freellmapi_find(cfg):
+    """Look for a running FreeLLMAPI router (the saved address, the desktop app, Docker). Saves and returns it."""
+    saved = cfg.get("base_urls", {}).get("freellmapi")
+    for base in ([saved] if saved else []) + [u for u in FREELLMAPI_URLS if u != saved]:
+        try:
+            urllib.request.urlopen(base.rstrip("/") + "/models", timeout=1.5).close()
+        except urllib.error.HTTPError:
+            pass  # it answered (401 without a key): the router is running
+        except (urllib.error.URLError, OSError, ValueError):
+            continue
+        cfg.setdefault("base_urls", {})["freellmapi"] = base
+        return base
+    return None
+
+
 def freellmapi_ready(cfg):
     """FreeLLMAPI is a router you run yourself; its key only exists once it's installed. Explain if it isn't."""
-    base = (cfg.get("base_urls", {}).get("freellmapi") or PROVIDERS["freellmapi"]["base_url"]).rstrip("/")
-    try:
-        urllib.request.urlopen(base + "/models", timeout=3).close()
-        up = True
-    except urllib.error.HTTPError:
-        up = True  # it answered (401 without a key): the router is running
-    except (urllib.error.URLError, OSError, ValueError):
-        up = False
-    dash = re.sub(r"/v1$", "", base)
-    if up:
-        console.print(Text.assemble(("  your router is running · its dashboard: ", FAINT), (dash, GLOW)))
-        tool_out("dashboard → Keys: add keys of free providers (Groq, Gemini…), then copy the unified key "
-                 "shown at the top of that page and paste it below")
-        open_page(dash)
+    base = freellmapi_find(cfg)
+    if base:
+        console.print(Text.assemble(("  found your FreeLLMAPI router at ", FAINT), (base, GLOW)))
+        tool_out("1. add your providers' keys in it: tray icon → Open Dashboard → Keys" + chr(10) +
+                 "2. tray icon → Copy Key (or the top of the Keys page), paste it below")
         return True
     console.print(Panel(Text.assemble(
-        ("FreeLLMAPI isn't running at ", ""), (base, WARN), (".\n", ""),
+        ("FreeLLMAPI isn't running on this computer.\n", ""),
         ("It's a separate app that pools free AI providers. Its key comes from the app itself:\n\n", DIM),
-        ("1. ", ACCENT), "install it: Windows/macOS app or Docker\n",
+        ("1. ", ACCENT), "install and start it: the Windows/macOS app (tray) or Docker\n",
         ("   ", ""), ("https://github.com/tashfeenahmed/freellmapi", GLOW), "\n",
-        ("2. ", ACCENT), "open http://localhost:3001 → Keys → add keys of free providers\n",
-        ("3. ", ACCENT), "copy the unified key (top of Keys), then /provider → freellmapi\n\n",
+        ("2. ", ACCENT), "tray icon → Open Dashboard → Keys → add keys of free providers\n",
+        ("3. ", ACCENT), "tray icon → Copy Key, then /provider → freellmapi again\n",
+        ("   On another computer? /provider → custom with its address and key.\n\n", DIM),
         ("Simpler: pick groq, cerebras or gemini directly; liagent's own /fallback switches "
          "between them when one hits its limit.", DIM)),
         title="FreeLLMAPI", border_style=BORDER, box=box.ROUNDED, expand=False))
@@ -782,7 +793,9 @@ def pick_provider(cfg, name=None):
         if c is None:
             return None
         name = names[c]
-    if name in URL_PROVIDERS:
+    if name == "freellmapi":
+        pass  # found (or explained) by freellmapi_ready() in prompt_key
+    elif name in URL_PROVIDERS:
         url = text_input("base URL (e.g. http://host:8000/v1)",
                          default=cfg.get("base_urls", {}).get(name) or PROVIDERS[name]["base_url"] or "")
         if not url:
@@ -2629,7 +2642,10 @@ class Agent:
                 return
             name = names[c]
         p = PROVIDERS[name]
-        if name in URL_PROVIDERS:
+        if name == "freellmapi":
+            if not freellmapi_ready(self.cfg):
+                return
+        elif name in URL_PROVIDERS:
             url = text_input("base URL (e.g. http://host:8000/v1)",
                              default=self.cfg.get("base_urls", {}).get(name) or p["base_url"] or "")
             if not url:
