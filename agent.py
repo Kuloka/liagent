@@ -609,7 +609,7 @@ class Live:
                  screen=False, **kw):
         self.r, self.rps, self.transient, self.auto, self.screen = renderable, refresh_per_second, transient, \
             auto_refresh, screen
-        self.drawn, self.stop = 0, threading.Event()
+        self.drawn, self.stop, self.last = 0, threading.Event(), None
         self.off = not sys.stdout.isatty()  # piped / systemd: no animations, like rich
 
     def __enter__(self):
@@ -636,7 +636,7 @@ class Live:
         with _OUT:
             if self.drawn:
                 console.write("\r\x1b[2K" + "\x1b[1A\x1b[2K" * (self.drawn - 1))
-                self.drawn = 0
+                self.drawn, self.last = 0, None
 
     def refresh(self):
         if self.r is None or self.off:
@@ -648,9 +648,15 @@ class Live:
                 lines = lines[:size.lines - 1]
                 console.write("\x1b[H" + "".join(f"{_ansi(s)}\x1b[K\n" for s in lines) + "\x1b[J")
                 return
-            self.clear()
-            console.write("\n".join(_ansi(s) for s in lines))
-            self.drawn = len(lines)
+            frame = [_ansi(s) for s in lines]
+            if frame == self.last and self.drawn:
+                return
+            # overwrite in place (no blank flash between frames): back to the first line, write each line and
+            # erase what's left of it, then erase leftover lines below
+            out = "\r" + (f"\x1b[{self.drawn - 1}A" if self.drawn > 1 else "")
+            out += "\x1b[K\n".join(frame) + "\x1b[K" + ("\x1b[J" if len(frame) < self.drawn else "")
+            console.write(out)
+            self.drawn, self.last = len(frame), frame
 
     def __exit__(self, *exc):
         self.stop.set()
