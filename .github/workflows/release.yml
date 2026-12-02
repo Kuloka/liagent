@@ -1,6 +1,8 @@
 name: release
 
-# Push a tag like v0.6.0 -> build liagent_all.deb, prove it installs on a clean system, publish a release.
+# Push a tag like v0.9 -> build both editions, prove each installs on a clean system, publish a release:
+#   liagent_all.deb       main edition (this branch: rich + prompt_toolkit terminal UI)
+#   liagent-zero_all.deb  zero-dependency edition (the zero-deps branch: standard library only)
 on:
   push:
     tags: ["v*"]
@@ -15,15 +17,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/checkout@v4
+        with:
+          ref: zero-deps
+          path: zero
+
       - name: Build
-        run: python3 packaging/build_deb.py dist
+        run: |
+          python3 packaging/build_deb.py dist
+          python3 zero/packaging/build_deb.py dist
 
       - name: Check package structure
         run: |
-          dpkg-deb --info dist/liagent_all.deb
-          dpkg-deb --contents dist/liagent_all.deb
+          for f in dist/liagent_all.deb dist/liagent-zero_all.deb; do
+            dpkg-deb --info "$f"
+            dpkg-deb --contents "$f"
+          done
 
-      - name: Install on a clean system and run
+      - name: Install the main edition on a clean system and run
         run: |
           sudo apt-get update
           sudo apt-get install -y ./dist/liagent_all.deb
@@ -31,20 +42,40 @@ jobs:
           python3 -c "import ast; ast.parse(open('/usr/lib/liagent/agent.py').read())"
           test -f /usr/lib/liagent/samples/en_cpu_temp.wav
 
+      - name: Install the zero edition without rich / prompt_toolkit and run
+        run: |
+          sudo apt-get remove -y liagent python3-rich python3-prompt-toolkit
+          sudo apt-get install -y ./dist/liagent-zero_all.deb
+          liagent --help
+          # -S: no site-packages at all, so this proves the zero edition imports nothing outside the stdlib
+          python3 -S /usr/lib/liagent/agent.py --help
+          grep -q -- '-zero"' /usr/lib/liagent/agent.py
+
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/liagent_all.deb \
+          gh release create "$GITHUB_REF_NAME" dist/liagent_all.deb dist/liagent-zero_all.deb \
             --title "liagent $GITHUB_REF_NAME" \
-            --notes "Install on a Raspberry Pi (Raspberry Pi OS Bookworm, Kali, Ubuntu, any Debian):
+            --notes "Two editions, same agent. Pick one (installing one replaces the other):
+
+          | | download | needs |
+          |---|---|---|
+          | **main** | \`liagent_all.deb\` | python3-rich, python3-prompt-toolkit (apt pulls them, ~12 MB) |
+          | **zero** | \`liagent-zero_all.deb\` | nothing but Python 3.8+ (~330 KB installed) |
 
           \`\`\`bash
+          # main edition
           wget https://github.com/Kuloka/liagent/releases/latest/download/liagent_all.deb
           sudo apt install ./liagent_all.deb
+
+          # or the zero-dependency edition
+          wget https://github.com/Kuloka/liagent/releases/latest/download/liagent-zero_all.deb
+          sudo apt install ./liagent-zero_all.deb
+
           liagent --key
           liagent
           \`\`\`
 
-          See PI.md for details."
+          Or with Node: \`npx liagent\` / \`npx liagent@zero\`. See PI.md for details."

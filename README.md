@@ -3,7 +3,11 @@
 # liagent
 
 Terminal AI agent for Raspberry Pi cyberdecks. Runs on **every Pi** (Zero … 5, 32/64-bit) with Raspberry Pi OS, Kali or any Debian: one Python file,
-two pure-Python dependencies, ~23 MB installed, ~40 MB RAM. Also runs on Windows for testing.
+two pure-Python dependencies (~12 MB with theirs). Also runs on Windows for testing.
+
+> **Zero-dependency edition:** the same agent with its own terminal UI on the standard library, about 330 KB
+> installed in total: `liagent-zero_all.deb` from the releases, `npx liagent@zero`, or the
+> [`zero-deps`](https://github.com/Kuloka/liagent/tree/zero-deps) branch.
 
 **Does:** shell commands (each one behind a yes / always / no menu) · files with diffs and `/undo` · system
 status · opens apps, files and URLs · GPIO · Wi-Fi · voice in and out · remembers facts about your deck ·
