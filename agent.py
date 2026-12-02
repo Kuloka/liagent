@@ -44,7 +44,7 @@ from pathlib import Path
 
 
 NAME = "liagent"
-VERSION = "0.9-zero"  # the zero-dependency edition; main has the rich + prompt_toolkit one
+VERSION = "0.9.1-zero"  # the zero-dependency edition; main has the rich + prompt_toolkit one
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -76,6 +76,8 @@ PROVIDERS = {
                      "https://openrouter.ai/keys", "hundreds of models, some free"),
     "pollinations": _p("https://gen.pollinations.ai/v1", "openai", "POLLINATIONS_API_KEY",
                        "https://enter.pollinations.ai/keys", "many models behind one key"),
+    "coarena": _p("https://coarena.ai/api/v1", "ergo-1-0", "COARENA_API_KEY",
+                  "https://coarena.ai/account/api/keys", "free key, no card · stores prompts"),
     "mistral": _p("https://api.mistral.ai/v1", "mistral-small-latest", "MISTRAL_API_KEY",
                   "https://console.mistral.ai/api-keys", "free tier, EU"),
     "openai": _p("https://api.openai.com/v1", "gpt-5-mini", "OPENAI_API_KEY",
