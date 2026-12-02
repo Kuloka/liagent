@@ -1,6 +1,6 @@
 {
   "name": "liagent",
-  "version": "0.9.5",
+  "version": "0.9.6",
   "description": "Tiny terminal AI agent for Raspberry Pi cyberdecks: shell, files, GPIO, voice, web UI, Discord bot, calculators/LoRa/SMS. One Python file, ~240 KB.",
   "bin": {
     "liagent": "bin/liagent.js"

@@ -13,7 +13,7 @@ two pure-Python dependencies (~12 MB with theirs). Also runs on Windows for test
 status · opens apps, files and URLs · GPIO · Wi-Fi · voice in and out · remembers facts about your deck ·
 saves every command it runs into a cheatsheet and quizzes you on it · a web UI for your phone and a Discord bot.
 
-**Brain:** any OpenAI-compatible provider: Groq (default, free key), Cerebras, Gemini, OpenRouter, Pollinations, CoArena, Mistral,
+**Brain:** any OpenAI-compatible provider: Groq (default, free key), Cerebras, Gemini, OpenRouter, Pollinations, CoArena, NVIDIA NIM, Hugging Face, Z.ai (GLM), Requesty, Mistral,
 OpenAI, DeepSeek, a [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) router, a custom URL, or Ollama offline.
 **Fallback:** when a provider hits its rate limit, runs out of quota, fails or the network drops, liagent retries the same request with the next provider you have a key for (or local Ollama when offline) and goes back to the main one a minute later. `/fallback` turns it off.
 

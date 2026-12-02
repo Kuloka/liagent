@@ -59,7 +59,7 @@ from rich.table import Table
 from rich.text import Text
 
 NAME = "liagent"
-VERSION = "0.9.5"
+VERSION = "0.9.6"
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -93,6 +93,14 @@ PROVIDERS = {
                        "https://enter.pollinations.ai/keys", "many models behind one key"),
     "coarena": _p("https://coarena.ai/api/v1", "ergo-1-0", "COARENA_API_KEY",
                   "https://coarena.ai/account/api/keys", "free key, no card · stores prompts"),
+    "nvidia": _p("https://integrate.api.nvidia.com/v1", "nvidia/nemotron-3.5-super-vl-120b-a12b", "NVIDIA_API_KEY",
+                 "https://build.nvidia.com/settings/api-keys", "free credits, big open models"),
+    "huggingface": _p("https://router.huggingface.co/v1", "openai/gpt-oss-120b", "HF_TOKEN",
+                      "https://huggingface.co/settings/tokens", "free monthly credits, 100+ open models"),
+    "zai": _p("https://api.z.ai/api/paas/v4", "glm-4.7-flash", "ZAI_API_KEY",
+              "https://z.ai/manage-apikey/apikey-list", "GLM Flash models free"),
+    "requesty": _p("https://router.requesty.ai/v1", "google/gemma-4-31b-it", "REQUESTY_API_KEY",
+                   "https://app.requesty.ai/api-keys", "free plan, 200 requests a day"),
     "mistral": _p("https://api.mistral.ai/v1", "mistral-small-latest", "MISTRAL_API_KEY",
                   "https://console.mistral.ai/api-keys", "free tier, EU"),
     "openai": _p("https://api.openai.com/v1", "gpt-5-mini", "OPENAI_API_KEY",
@@ -689,6 +697,10 @@ KEY_HELP = {  # what to click on the key page
     "pollinations": "sign in → create a key → copy",
     "coarena": "sign in → accept the Model API terms → Create key → copy (free, no card)",
     "mistral": "sign in → choose the free Experiment plan → Create new key → copy",
+    "nvidia": "sign in (free NVIDIA developer account) → Generate API Key → copy (starts with nvapi-)",
+    "huggingface": "sign in → Create new token → Fine-grained → tick 'Make calls to Inference Providers' → copy",
+    "zai": "sign up → API Keys → Create → copy (the GLM *-flash models are free)",
+    "requesty": "sign up (free plan, no card) → Create API key → copy; models priced 0 are the free ones",
     "openai": "sign in → add billing → Create new secret key → copy",
     "deepseek": "sign in → top up a little → Create new API key → copy",
 }
@@ -790,7 +802,7 @@ def pick_provider(cfg, name=None):
         keys = cfg.get("keys", {})
         cur = cfg.get("provider", "groq")
         c = choose([f"{n:<13} {PROVIDERS[n]['about']}" + ("   ✓ key" if keys.get(n) else "") for n in names],
-                   title="Provider · free: groq, cerebras, gemini, mistral, coarena · offline: ollama",
+                   title="Provider · free: groq, cerebras, gemini, mistral, coarena, nvidia, zai… · offline: ollama",
                    start=names.index(cur) if cur in names else 0)
         if c is None:
             return None
