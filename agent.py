@@ -44,7 +44,7 @@ from pathlib import Path
 
 
 NAME = "liagent"
-VERSION = "0.9.2-zero"  # the zero-dependency edition; main has the rich + prompt_toolkit one
+VERSION = "0.9.3-zero"  # the zero-dependency edition; main has the rich + prompt_toolkit one
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -84,6 +84,8 @@ PROVIDERS = {
                  "https://platform.openai.com/api-keys", "paid"),
     "deepseek": _p("https://api.deepseek.com/v1", "deepseek-chat", "DEEPSEEK_API_KEY",
                    "https://platform.deepseek.com/api_keys", "paid, cheap"),
+    "freellmapi": _p("http://localhost:3001/v1", "auto", "FREELLMAPI_API_KEY", "http://localhost:3001",
+                     "your FreeLLMAPI router: 80+ free providers"),
     "ollama": _p("http://localhost:11434/v1", "qwen2.5:3b", None, None, "local, works offline"),
     "custom": _p(None, "", "CUSTOM_API_KEY", None, "any OpenAI-compatible URL"),
 }
@@ -1193,6 +1195,7 @@ COMMANDS = {
     "/icons": "language icons: emoji / nerd font / badge",
     "/status": "system status",
     "/reflexes": "if-then rules the deck runs by itself",
+    "/fallback": "switch provider when one hits its limit",
     "/mesh": "talk to your other decks",
     "/devices": "calculators, Arduino/ESP32, LoRa, SMS, MQTT",
     "/wiring": "photo check before GPIO writes on/off",
@@ -1691,6 +1694,9 @@ def prompt_key(cfg, provider):
     return True
 
 
+URL_PROVIDERS = ("custom", "freellmapi")  # providers whose address the user may need to type
+
+
 def pick_provider(cfg, name=None):
     """Choose a provider (a menu, unless named), ask for its key or URL, and make it the active one.
     Returns the provider name, or None if cancelled."""
@@ -1704,11 +1710,12 @@ def pick_provider(cfg, name=None):
         if c is None:
             return None
         name = names[c]
-    if name == "custom":
-        url = text_input("base URL (e.g. http://host:8000/v1)", default=cfg.get("base_urls", {}).get("custom", ""))
+    if name in URL_PROVIDERS:
+        url = text_input("base URL (e.g. http://host:8000/v1)",
+                         default=cfg.get("base_urls", {}).get(name) or PROVIDERS[name]["base_url"] or "")
         if not url:
             return None
-        cfg.setdefault("base_urls", {})["custom"] = url
+        cfg.setdefault("base_urls", {})[name] = url
     if PROVIDERS[name]["env_key"] and not prompt_key(cfg, name) and name != "custom":
         return None
     if name == "ollama":
@@ -1716,6 +1723,9 @@ def pick_provider(cfg, name=None):
                  "&& ollama pull qwen2.5:3b")
     cfg["provider"] = name
     save_config(cfg)
+    if name == "freellmapi":
+        tool_out("the key is the router's unified key (its dashboard → Keys). Router: "
+                 "https://github.com/tashfeenahmed/freellmapi")
     tool_line("provider", f"{name} is active · change any time with /provider", mark="✓", style="green")
     return name
 
@@ -3495,13 +3505,15 @@ class Agent:
         self.wiring_asked = set()
         self.preapproved = False  # internal actions (/undo's sudo script) skip the permission menu
         self.style_hint = None    # set while a small device is asking: short plain answers
+        self.override, self.override_until = None, 0.0  # fallback provider while the main one is limited
+        self.routed = None        # x-routed-via from routers like FreeLLMAPI
         self.client = None
         self.connect()
 
     # -- provider --
     @property
     def provider(self):
-        return self.cfg.get("provider", "groq")
+        return self.override or self.cfg.get("provider", "groq")
 
     @property
     def model(self):
@@ -3545,12 +3557,12 @@ class Agent:
                 return
             name = names[c]
         p = PROVIDERS[name]
-        if name == "custom":
+        if name in URL_PROVIDERS:
             url = text_input("base URL (e.g. http://host:8000/v1)",
-                             default=self.cfg.get("base_urls", {}).get("custom", ""))
+                             default=self.cfg.get("base_urls", {}).get(name) or p["base_url"] or "")
             if not url:
                 return
-            self.cfg.setdefault("base_urls", {})["custom"] = url
+            self.cfg.setdefault("base_urls", {})[name] = url
         if p["env_key"]:
             if self.key_for(name):
                 c = choose(["Keep the saved key", "Enter a new key"], title=f"{name} · API key")
@@ -3561,6 +3573,7 @@ class Agent:
             elif not prompt_key(self.cfg, name) and name != "custom":
                 return
         self.cfg["provider"] = name
+        self.override = None
         save_config(self.cfg)
         self.connect()
         tool_line("provider", f"{self.provider} · {self.base_url}")
@@ -3571,11 +3584,16 @@ class Agent:
         self.tokens += int(u.get("total_tokens") or 0)
         self.ctx = int(u.get("prompt_tokens") or self.ctx)
         h = self.client.last_headers
+        self.routed = h.get("x-routed-via")
         rem, lim = h.get("x-ratelimit-remaining-tokens"), h.get("x-ratelimit-limit-tokens")
         self.tpm = (int(rem), int(lim)) if rem and lim and rem.isdigit() and lim.isdigit() else None
 
     def toolbar(self):
         parts = [("class:bottom-toolbar", f" {self.provider} · "), ("class:bottom-toolbar.accent", self.model)]
+        if self.override:
+            parts.append(("class:bottom-toolbar.warn", "  ↻ fallback"))
+        if self.routed:
+            parts.append(("class:bottom-toolbar", f"  via {self.routed}"))
         if self.cfg.get("auto_approve"):
             parts.append(("class:bottom-toolbar.warn", "  ⚡ yolo"))
         if self.cfg.get("speak"):
@@ -3682,7 +3700,8 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
     def call_llm(self):
         system = self.system_prompt() + (f"\n\n{self.style_hint}" if self.style_hint else "")
         msgs = [{"role": "system", "content": system}] + self.trimmed()
-        for attempt in range(3):
+        tried = set()
+        for attempt in range(3 + len(PROVIDERS)):
             try:
                 with Thinking() as th:
                     kw = dict(model=self.model, messages=msgs, tools=TOOLS, tool_choice="auto", max_tokens=4096)
@@ -3701,6 +3720,9 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 if e.status in (400, 422) and "stream" in e.message.lower() and not self.cfg.get("no_stream"):
                     self.cfg["no_stream"] = True
                     save_config(self.cfg)
+                    continue
+                nxt = self.fallback_to(e, tried)
+                if nxt:
                     continue
                 if e.status in (400, 404, 415, 422) and has_images(msgs):
                     self.messages[:] = strip_images(self.messages)
@@ -3723,6 +3745,38 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 fail(f"[red]✗ Unexpected reply from the provider:[/] {e}")
                 return None
         return None
+
+    def fallback_chain(self, offline=False):
+        """Other providers to try, in /provider order: ones with a saved key, plus local Ollama when offline."""
+        main = self.cfg.get("provider", "groq")
+        out = [n for n in PROVIDERS if n not in (main, "custom", "ollama") and n not in URL_PROVIDERS
+               and PROVIDERS[n]["env_key"] and self.key_for(n)]
+        if offline and main != "ollama":
+            try:
+                socket.create_connection(("127.0.0.1", 11434), 0.3).close()
+                out.append("ollama")
+            except OSError:
+                pass
+        return out
+
+    def fallback_to(self, e, tried):
+        """On a rate limit, an empty quota, a server error or no network: switch to the next provider."""
+        msg = e.message.lower()
+        limited = e.status in (0, 402, 408, 413, 429) or e.status >= 500 or \
+            (e.status in (400, 403) and any(w in msg for w in ("quota", "rate limit", "credit", "insufficient")))
+        if not limited or not self.cfg.get("fallback", True):
+            return None
+        tried.add(self.provider)
+        nxt = next((n for n in self.fallback_chain(offline=e.status == 0) if n not in tried), None)
+        if not nxt:
+            return None
+        why = {0: "no connection", 402: "out of credit", 413: "request too big", 429: "rate limited"}.get(
+            e.status, "quota" if e.status in (400, 403) else f"error {e.status}")
+        old = self.provider
+        self.override, self.override_until = nxt, time.monotonic() + 60
+        self.connect()
+        tool_line("fallback", f"{old}: {why} → {nxt} · {self.model}", mark="↻", style=WARN)
+        return nxt
 
     @staticmethod
     def on_stream(th, kind, data):
@@ -3749,6 +3803,9 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             TURN["t0"] = None
 
     def _turn(self, text):
+        if self.override and time.monotonic() > self.override_until:
+            self.override = None
+            self.connect()
         sent = text
         if self.notes:
             sent = "[" + " ".join(self.notes) + "]\n" + text
@@ -4446,6 +4503,13 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             rain()
         elif cmd == "reflexes":
             self.reflex_menu()
+        elif cmd == "fallback":
+            self.cfg["fallback"] = not self.cfg.get("fallback", True)
+            save_config(self.cfg)
+            chain = self.fallback_chain()
+            tool_line("fallback", ("on · " + (" → ".join([self.cfg.get("provider", "groq")] + chain) if chain else
+                                             "add a key for a second provider (liagent --key) to have somewhere "
+                                             "to switch to")) if self.cfg["fallback"] else "off", mark="↻")
         elif cmd == "mesh":
             self.mesh_menu()
         elif cmd == "devices":
