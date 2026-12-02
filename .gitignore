@@ -8,3 +8,5 @@ config.json
 groq.key
 *.tar.gz
 dist/
+node_modules/
+*.tgz

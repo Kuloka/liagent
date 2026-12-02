@@ -19,6 +19,7 @@ OpenAI, DeepSeek, a custom URL, or Ollama offline.
   sudo apt install ./liagent_all.deb && liagent --key && liagent
   ```
   Details, Kali notes and troubleshooting: **[PI.md](PI.md)**
+- **Anywhere with Node.js and Python 3.8+:** `npx liagent` (the first run puts its two Python libraries in a private venv)
 - **Windows:** `powershell -ExecutionPolicy Bypass -File install.ps1`, then in a new terminal `liagent --key`, `liagent`
 
 ## Commands

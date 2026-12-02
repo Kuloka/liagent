@@ -74,7 +74,7 @@ Source: https://github.com/Kuloka/liagent
 
 Files: *
 Copyright: Kuloka
-License: see the repository
+License: MIT
 """
 
 
