@@ -2922,7 +2922,7 @@ class Hub:
                 "model": a.model, "tokens": a.tokens, "yolo": bool(a.cfg.get("auto_approve")), "busy": self.busy,
                 "theme": THEMES[THEME], "cpu": round(s.cpu(), 1), "temp": s.temp(), "mem": [used, total],
                 "disk": [du.used / 2**30, du.total / 2**30], "net": [rx, tx], "wifi": [ssid, sig],
-                "bat": list(bat) if bat else None, "cwd": short_path(a.cwd), "cmds": REMOTE_COMMANDS}
+                "bat": list(bat) if bat else None, "cwd": short_path(a.cwd), "cmds": REMOTE_COMMANDS, "logo": LOGO}
 
 
 REMOTE_COMMANDS = {
@@ -3620,7 +3620,9 @@ display:flex;flex-direction:column}
 .w{width:100%;max-width:820px;margin:0 auto;padding:0 16px}
 header{display:flex;justify-content:space-between;padding:10px 0;color:var(--d)}header b{color:var(--t);font-weight:600}
 main{flex:1;overflow-y:auto;overflow-x:hidden}#log{display:flex;flex-direction:column;gap:14px;padding:8px 16px 16px}
-.hi{color:var(--d);margin-top:20vh;text-align:center}
+.hi{color:var(--d);margin-top:18vh;text-align:center}.hi pre{display:inline-block;margin:0 0 14px;padding:0;border:0;background:none;color:var(--a);line-height:1.15;text-align:left;white-space:pre}
+#log>div{animation:in .2s ease-out}@keyframes in{from{opacity:0;transform:translateY(4px)}}
+.typing{white-space:pre-wrap}.ai pre{position:relative}.cp{all:unset;position:absolute;top:4px;right:8px;color:var(--d);font-size:12px;cursor:pointer;opacity:0}.ai pre:hover .cp{opacity:1}.cp:hover{color:var(--t)}
 .u{border-left:2px solid var(--a);padding:2px 0 2px 12px;color:#f0f0f0;white-space:pre-wrap;word-break:break-word}
 .u small{color:var(--d);margin-left:8px}
 .ai{word-break:break-word}.ai p{margin:0 0 .5em}.ai p:last-child{margin:0}.ai ul{margin:0 0 .5em;padding-left:2ch}
@@ -3643,7 +3645,7 @@ details summary{color:var(--d);cursor:pointer;list-style:none;padding-left:13px}
 footer{padding-bottom:calc(8px + env(safe-area-inset-bottom))}
 form{display:flex;gap:10px;align-items:flex-start;border:1px solid var(--l);border-radius:4px;padding:9px 12px}
 form:focus-within{border-color:#3a3a3a}form span{color:var(--a)}
-textarea{flex:1;resize:none;max-height:160px;background:none;border:0;outline:none;color:var(--t);font:inherit;padding:0}
+textarea{flex:1;resize:none;max-height:160px;background:none;border:0;outline:none;color:var(--t);font:inherit;padding:0;caret-color:var(--a)}
 #st{display:flex;justify-content:space-between;gap:12px;color:var(--d);font-size:12px;padding:6px 2px 0;white-space:nowrap;
 overflow:hidden}#st span{overflow:hidden;text-overflow:ellipsis}
 kbd{font:inherit}
@@ -3652,25 +3654,29 @@ kbd{font:inherit}
 #menu b{color:var(--t);font-weight:500;min-width:9ch}#menu span{color:var(--d)}
 </style></head><body>
 <header class=w><span><b>liagent</b> <span id=ver></span></span><span id=host></span></header>
-<main id=m><div class=w id=log><div class=hi id=hi>ask your deck anything</div></div></main>
+<main id=m><div class=w id=log></div></main>
 <footer class=w><div id=busy><i>●</i> <span id=bl></span> <span id=bt></span> · esc to stop</div>
 <div id=menu></div><form id=f><span>&gt;</span><textarea id=q rows=1 autocomplete=off autofocus></textarea></form>
 <div id=st><span id=s1></span><span id=s2></span></div></footer>
 <script>
 const $=s=>document.querySelector(s),log=$('#log'),main=$('#m'),E=s=>String(s??'').replace(/[&<>"']/g,c=>'&#'+c.charCodeAt(0)+';');
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-Liagent':'1'},body:JSON.stringify(b||{})});
-let last=0,t0=0,busy=false,ask=null,keys='',cmds={},sel=0,hits=[],hist=JSON.parse(localStorage.lh||'[]'),hp=-1;
+const boot=Date.now(),hint='ask your deck anything · <b>/</b> for commands';let logo='',cpuh=[],last=0,t0=0,busy=false,ask=null,keys='',cmds={},sel=0,hits=[],hist=JSON.parse(localStorage.lh||'[]'),hp=-1;
 function md(s){return String(s).split(/```[^\n]*\n?/).map((p,i)=>{if(i%2)return'<pre><code>'+E(p.replace(/\n$/,''))+'</code></pre>';
 const h=E(p).replace(/`([^`\n]+)`/g,'<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g,'<b>$1</b>');
 return h.split(/\n{2,}/).map(b=>{const L=b.split('\n').filter(l=>l.trim());if(L.length&&L.every(l=>/^\s*[-*•] /.test(l)))
 return'<ul>'+L.map(l=>'<li>'+l.replace(/^\s*[-*•] /,'')+'</li>').join('')+'</ul>';
 if(/^#{1,4} /.test(b))return'<h3>'+b.replace(/^#+ /,'')+'</h3>';return b.trim()?'<p>'+b.trim().replace(/\n/g,'<br>')+'</p>':''}).join('')}).join('')}
+function hello(t){log.innerHTML='<div class=hi id=hi><pre>'+E(logo)+'</pre><div>'+t+'</div></div>'}
+function copy(t){if(navigator.clipboard&&isSecureContext)return navigator.clipboard.writeText(t);const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();document.execCommand('copy');a.remove()}
+function deco(d){d.querySelectorAll('pre').forEach(p=>{const b=document.createElement('button');b.className='cp';b.textContent='copy';b.onclick=()=>{copy(p.querySelector('code')?.textContent||'');b.textContent='copied';setTimeout(()=>b.textContent='copy',1200)};p.appendChild(b)})}
+function type(d,t){const n=Math.max(1,Math.min(28,t.length/6|0));let k=0;d.classList.add('typing');const tm=setInterval(()=>{const near=main.scrollHeight-main.scrollTop-main.clientHeight<150;if(++k>=n){clearInterval(tm);d.classList.remove('typing');d.innerHTML=md(t);deco(d)}else d.textContent=t.slice(0,t.length*k/n|0)+'▌';if(near)main.scrollTop=main.scrollHeight},22)}
 function add(html,cls){$('#hi')?.remove();const d=document.createElement('div');d.className=cls||'';d.innerHTML=html;
 const near=main.scrollHeight-main.scrollTop-main.clientHeight<150;log.appendChild(d);if(near)main.scrollTop=main.scrollHeight;return d}
 function answer(i){if(ask)post('/api/answer',{ask,choice:i})}
 function ev(e){last=Math.max(last,e.id);const k=e.kind;
 if(k=='user')add(E(e.text)+(e.who&&e.who!='web'?'<small>'+E(e.who)+'</small>':''),'u');
-else if(k=='say')add(md(e.text),'ai');
+else if(k=='say'){if(Date.now()-boot>1500)type(add('','ai'),e.text);else deco(add(md(e.text),'ai'))}
 else if(k=='tool')add(E(e.mark)+' <b>'+E(e.name)+'</b>  '+E(e.arg),'tl'+(e.bad?' bad':''));
 else if(k=='out'){const l=e.text.split('\n');add(l.length>4?'<details><summary>'+(l.length)+' lines of output</summary><pre>'+E(e.text)+'</pre></details>'
 :'<pre>'+E(e.text)+'</pre>','out'+(e.bad?' bad':''))}
@@ -3683,7 +3689,8 @@ d.querySelectorAll('button').forEach(b=>b.onclick=()=>answer(+b.dataset.i))}
 else if(k=='answered'){if(ask==e.ask)ask=null;const d=$('#a'+e.ask);if(d){d.classList.add('done');d.querySelector('.btns').outerHTML='<div class=res>→ '+E(e.label.toLowerCase())+'</div>'}}
 else if(k=='busy'){busy=true;$('#busy').classList.add('on');$('#bl').textContent=e.label;t0=t0||Date.now()}
 else if(k=='done'){busy=false;$('#busy').classList.remove('on');t0=0}
-else if(k=='clear')log.innerHTML='<div class=hi id=hi>new conversation</div>'}
+else if(k=='clear')hello('new conversation')}
+setInterval(()=>{if(busy)$('#busy i').textContent='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'[(Date.now()/80|0)%10]},80);
 setInterval(()=>{if(t0)$('#bt').textContent=Math.round((Date.now()-t0)/1e3)+'s'},500);
 function connect(){const s=new EventSource('/api/events?after='+last);s.onmessage=m=>ev(JSON.parse(m.data));
 s.onerror=()=>{$('#s2').textContent='reconnecting…';s.close();setTimeout(connect,2000)}}
@@ -3691,7 +3698,8 @@ const kb=b=>b>1e6?(b/1e6).toFixed(1)+'M':b>1e3?Math.round(b/1e3)+'K':Math.round(
 async function state(){try{const s=await(await fetch('/api/state')).json();
 document.documentElement.style.setProperty('--a',s.theme.accent);$('#ver').textContent='v'+s.version;$('#host').textContent=s.host;
 $('#s1').textContent=s.provider+' · '+s.model+(s.yolo?' · yolo':'');cmds=s.cmds||{};
-$('#s2').textContent=['cpu '+Math.round(s.cpu)+'%',s.temp!=null?Math.round(s.temp)+'°C':'','ram '+s.mem[0].toFixed(1)+'/'+s.mem[1].toFixed(1)+'G',
+cpuh.push(s.cpu);cpuh=cpuh.slice(-12);if(!logo&&s.logo){logo=s.logo.join('\n');if($('#hi')||!log.children.length)hello(hint)}
+$('#s2').textContent=['cpu '+cpuh.map(v=>'▁▂▃▄▅▆▇█'[Math.min(7,v/12.5|0)]).join('')+' '+Math.round(s.cpu)+'%',s.temp!=null?Math.round(s.temp)+'°C':'','ram '+s.mem[0].toFixed(1)+'/'+s.mem[1].toFixed(1)+'G',
 s.bat?'bat '+Math.round(s.bat[0])+'%':'','↓'+kb(s.net[0])+' ↑'+kb(s.net[1])].filter(Boolean).join('  ')}catch(e){$('#s2').textContent='offline'}}
 const q=$('#q');async function send(t){t=t.trim();if(!t)return;const r=await post('/api/send',{text:t});
 if(r.status==409)$('#s2').textContent='busy: wait, or esc to stop';else if(r.ok){
