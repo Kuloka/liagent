@@ -1729,9 +1729,11 @@ def freellmapi_ready(cfg):
     """FreeLLMAPI is a router you run yourself; its key only exists once it's installed. Explain if it isn't."""
     base = freellmapi_find(cfg)
     if base:
-        console.print(Text.assemble(("  found your FreeLLMAPI router at ", FAINT), (base, GLOW)))
-        tool_out("1. add your providers' keys in it: tray icon → Open Dashboard → Keys" + chr(10) +
-                 "2. tray icon → Copy Key (or the top of the Keys page), paste it below")
+        dash = re.sub(r"/v1/?$", "", base) + "/keys"  # the dashboard page; the /v1 address is for programs
+        console.print(Text.assemble(("  found your FreeLLMAPI router · its dashboard: ", FAINT), (dash, GLOW)))
+        tool_out("1. on that page add your providers' keys (Groq, Gemini, Cerebras…)" + chr(10) +
+                 "2. copy the unified key (top of the page, or tray icon → Copy Key) and paste it below")
+        open_page(dash)
         return True
     console.print(Panel(Text.assemble(
         ("FreeLLMAPI isn't running on this computer.\n", ""),
