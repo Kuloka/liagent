@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build liagent-pi.tar.gz for a Raspberry Pi: every committed file (from git, so LF line endings)
+"""Build vyxlm-pi.tar.gz for a Raspberry Pi: every committed file (from git, so LF line endings)
 plus your Groq key as groq.key. install.sh imports the key and deletes that file.
 
-    python pack_pi.py            -> ../liagent-pi.tar.gz
+    python pack_pi.py            -> ../vyxlm-pi.tar.gz
     python pack_pi.py out.tgz
 
 The archive contains your key: copy it to your Pi, don't share it. The key is never committed.
@@ -35,13 +35,13 @@ def groq_key():
 
 
 def add(tar, name, data, mode):
-    info = tarfile.TarInfo(f"liagent/{name}")
+    info = tarfile.TarInfo(f"vyxlm/{name}")
     info.size, info.mode, info.mtime = len(data), mode, int(time.time())
     tar.addfile(info, io.BytesIO(data))
 
 
 def main():
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "liagent-pi.tar.gz"
+    out = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE.parent / "vyxlm-pi.tar.gz"
     if git("status", "--porcelain").strip():
         print("note: uncommitted changes are NOT included — the archive is built from the last commit")
     files = [f for f in git("ls-files").decode().splitlines() if f]

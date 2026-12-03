@@ -1,9 +1,9 @@
 {
-  "name": "liagent",
-  "version": "0.9.6",
+  "name": "vyxlm",
+  "version": "0.9.7",
   "description": "Tiny terminal AI agent for Raspberry Pi cyberdecks: shell, files, GPIO, voice, web UI, Discord bot, calculators/LoRa/SMS. One Python file, ~240 KB.",
   "bin": {
-    "liagent": "bin/liagent.js"
+    "vyxlm": "bin/vyxlm.js"
   },
   "files": [
     "agent.py",
@@ -28,12 +28,12 @@
     "gpio",
     "lora"
   ],
-  "homepage": "https://github.com/Kuloka/liagent",
+  "homepage": "https://github.com/Kuloka/vyxlm",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Kuloka/liagent.git"
+    "url": "git+https://github.com/Kuloka/vyxlm.git"
   },
-  "bugs": "https://github.com/Kuloka/liagent/issues",
+  "bugs": "https://github.com/Kuloka/vyxlm/issues",
   "author": "Kuloka",
   "license": "MIT"
 }

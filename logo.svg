@@ -1,7 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512"><title>liagent</title><defs>
-  <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="80" y1="80" x2="432" y2="432"><stop offset="0" stop-color="#ffb347"/><stop offset=".5" stop-color="#ff6a1a"/><stop offset="1" stop-color="#ff2e2e"/></linearGradient>
-  <radialGradient id="glow" cx=".5" cy=".5" r=".6"><stop offset="0" stop-color="#ff6a1a" stop-opacity=".2"/><stop offset="1" stop-color="#ff6a1a" stop-opacity="0"/></radialGradient>
-</defs>
-<rect width="512" height="512" rx="112" fill="#0e0b16"/><rect width="512" height="512" rx="112" fill="url(#glow)"/><path d="M110 100 h74 v238 h218 v74 h-292 z" fill="url(#g)"/>
-<rect x="328" y="100" width="74" height="176" rx="6" fill="url(#g)"/>
-<rect x="222" y="100" width="74" height="74" rx="6" fill="#ffffff"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512"><title>vyxlm</title><rect width="512" height="512" rx="112" fill="#070707"/><linearGradient id="gi" gradientUnits="userSpaceOnUse" x1="160.0" x2="352.0"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#7a7a7a"/></linearGradient><g fill="url(#gi)"><rect x="160.0" y="128.0" width="63.0" height="63.0"/><rect x="288.0" y="128.0" width="63.0" height="63.0"/><rect x="160.0" y="192.0" width="63.0" height="63.0"/><rect x="288.0" y="192.0" width="63.0" height="63.0"/><rect x="160.0" y="256.0" width="63.0" height="63.0"/><rect x="288.0" y="256.0" width="63.0" height="63.0"/><rect x="224.0" y="320.0" width="63.0" height="63.0"/></g></svg>

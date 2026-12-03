@@ -1,13 +1,27 @@
-<p align="center"><img src="banner.svg" alt="liagent — terminal AI agent for Raspberry Pi cyberdecks" width="100%"></p>
+<p align="center"><img src="banner.svg" alt="vyxlm — terminal AI agent for Raspberry Pi cyberdecks" width="100%"></p>
 
-# liagent
+<p align="center">
+  <a href="https://github.com/Kuloka/vyxlm/releases/latest"><img alt="release" src="https://img.shields.io/github/v/release/Kuloka/vyxlm?style=flat-square&labelColor=111111&color=e23b4e"></a>
+  <a href="https://www.npmjs.com/package/vyxlm"><img alt="npm" src="https://img.shields.io/npm/v/vyxlm?style=flat-square&labelColor=111111&color=e23b4e&label=npx%20vyxlm"></a>
+  <img alt="one python file" src="https://img.shields.io/badge/one%20python%20file-~240%20KB-e23b4e?style=flat-square&labelColor=111111">
+  <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-e23b4e?style=flat-square&labelColor=111111"></a>
+  <a href="https://github.com/Kuloka/vyxlm/stargazers"><img alt="stars" src="https://img.shields.io/github/stars/Kuloka/vyxlm?style=flat-square&labelColor=111111&color=e23b4e"></a>
+</p>
+
+# vyxlm
+
+<p align="center"><img src="boot.gif" alt="vyxlm starting: the pixels of the logo fly in while the provider, memory and reflexes load" width="576"></p>
+
+<p align="center"><sub>The real boot screen: the logo lands while vyxlm checks the provider and loads memory and reflexes. Any key skips it, <code>/fx</code> turns it off.</sub></p>
+
+If vyxlm is useful on your deck, a star helps other deck builders find it.
 
 Terminal AI agent for Raspberry Pi cyberdecks. Runs on **every Pi** (Zero … 5, 32/64-bit) with Raspberry Pi OS, Kali or any Debian: one Python file,
 two pure-Python dependencies (~12 MB with theirs). Also runs on Windows for testing.
 
-> **Zero-dependency edition:** the same agent with its own terminal UI on the standard library, about 370 KB
-> installed in total: `liagent-zero_all.deb` from the releases, `npx liagent@zero`, or the
-> [`zero-deps`](https://github.com/Kuloka/liagent/tree/zero-deps) branch.
+> **Zero-dependency edition:** the same agent with its own terminal UI on the standard library, packed into one
+> self-extracting file like an SFX archive: **~80 KB installed**. Get it as `vyxlm-zero_all.deb` from the releases, `npx vyxlm@zero`, or the
+> [`zero-deps`](https://github.com/Kuloka/vyxlm/tree/zero-deps) branch.
 
 **Does:** shell commands (each one behind a yes / always / no menu) · files with diffs and `/undo` · system
 status · opens apps, files and URLs · GPIO · Wi-Fi · voice in and out · remembers facts about your deck ·
@@ -15,17 +29,17 @@ saves every command it runs into a cheatsheet and quizzes you on it · a web UI 
 
 **Brain:** any OpenAI-compatible provider: Groq (default, free key), Cerebras, Gemini, OpenRouter, Pollinations, CoArena, NVIDIA NIM, Hugging Face, Z.ai (GLM), Requesty, Mistral,
 OpenAI, DeepSeek, a [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) router, a custom URL, or Ollama offline.
-**Fallback:** when a provider hits its rate limit, runs out of quota, fails or the network drops, liagent retries the same request with the next provider you have a key for (or local Ollama when offline) and goes back to the main one a minute later. `/fallback` turns it off.
+**Fallback:** when a provider hits its rate limit, runs out of quota, fails or the network drops, vyxlm retries the same request with the next provider you have a key for (or local Ollama when offline) and goes back to the main one a minute later. `/fallback` turns it off.
 
 ## Install
 - **Raspberry Pi:**
   ```bash
-  wget https://github.com/Kuloka/liagent/releases/latest/download/liagent_all.deb
-  sudo apt install ./liagent_all.deb && liagent --key && liagent
+  wget https://github.com/Kuloka/vyxlm/releases/latest/download/vyxlm_all.deb
+  sudo apt install ./vyxlm_all.deb && vyxlm --key && vyxlm
   ```
   Details, Kali notes and troubleshooting: **[PI.md](PI.md)**
-- **Anywhere with Node.js and Python 3.8+:** `npx liagent` (the first run puts its two Python libraries in a private venv)
-- **Windows:** `powershell -ExecutionPolicy Bypass -File install.ps1`, then in a new terminal `liagent --key`, `liagent`
+- **Anywhere with Node.js and Python 3.8+:** `npx vyxlm` (the first run puts its two Python libraries in a private venv)
+- **Windows:** `powershell -ExecutionPolicy Bypass -File install.ps1`, then in a new terminal `vyxlm --key`, `vyxlm`
 
 ## Commands
 Type `/` for the menu. Ctrl+C stops a reply, Ctrl+D quits.
@@ -38,7 +52,7 @@ Type `/` for the menu. Ctrl+C stops a reply, Ctrl+D quits.
 | `/memory` `/learn` `/undo` | remembered facts · cheatsheet and quiz · undo the last file change *or shell command* |
 | `/reflexes` `/mesh` `/wiring` | if-then rules · your other decks · photo check before GPIO (below) |
 | `/devices` | calculators, Arduino / ESP32, LoRa, SMS, MQTT can ask the deck ([DEVICES.md](DEVICES.md)) |
-| `/theme` `/icons` `/fx` `/rain` | colors · language icons (emoji / Nerd Font / tags) · animations · screensaver |
+| `/theme` `/icons` `/fx` `/rain` | colors (default `mono`) · language icons (emoji / Nerd Font / tags) · animations · screensaver |
 | `/web` `/discord` | control the deck from your phone or from Discord (below) |
 | `/clear` `/yolo` `/exit` | new chat · run without asking (careful) · quit |
 
@@ -65,17 +79,17 @@ Type `/` for the menu. Ctrl+C stops a reply, Ctrl+D quits.
 ## Remote: phone and Discord
 Pure standard library, no extra packages. Same agent, same permission questions, now with buttons.
 
-- **Web UI:** `liagent --web` (or `/web`) prints a link like `http://192.168.1.20:8765/?t=…` and a QR code.
+- **Web UI:** `vyxlm --web` (or `/web`) prints a link like `http://192.168.1.20:8765/?t=…` and a QR code.
   Scan it with a phone on the same Wi-Fi to get a plain monospace chat with a one-line status bar (cpu, temp,
   ram, net). Type `/` for the command menu, use ↑ for history, answer permission questions with `y` / `a` / `n`,
   and press Esc to stop a reply. The `?t=` part is a secret, so don't share the link.
 - **Remote commands** (web and Discord): `/status` `/models` `/model <name>` `/memory` `/learn` `/undo`
   `/yolo` `/reflexes` `/clear`.
-- **Discord bot:** `liagent --discord` (or `/discord`). The first run asks for a bot token
+- **Discord bot:** `vyxlm --discord` (or `/discord`). The first run asks for a bot token
   (discord.com/developers → New Application → Bot → Reset Token) and prints an invite link. Add the bot to your
   server, then DM it the 6-digit pairing code shown on the deck. After that it answers your DMs and your
   @mentions, and ignores everyone else. Say `stop` to stop a reply.
-- **Both, always on:** `liagent --serve` runs both without the terminal chat, and `liagent --service` installs it
+- **Both, always on:** `vyxlm --serve` runs both without the terminal chat, and `vyxlm --service` installs it
   as a systemd user service that starts at boot.
 - Remote users can't type the sudo password. It's only entered on the deck.
 

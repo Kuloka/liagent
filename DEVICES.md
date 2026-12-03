@@ -3,8 +3,8 @@
 A modded calculator, an Arduino with a 16×2 LCD, an ESP32, a LoRa radio a few km away, an old phone over SMS,
 a smart-home hub: if it can send a line of text, it can get an answer.
 
-Set them up with **`/devices`** in the chat. They run while liagent serves: `/web`, `liagent --serve` or
-`liagent --service`.
+Set them up with **`/devices`** in the chat. They run while vyxlm serves: `/web`, `vyxlm --serve` or
+`vyxlm --service`.
 
 | Link | Good for | Range |
 |---|---|---|

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""liagent — terminal AI agent for a Raspberry Pi 5 cyberdeck (also runs on Windows for testing).
+"""vyxlm — terminal AI agent for a Raspberry Pi 5 cyberdeck (also runs on Windows for testing).
 
 Talks to any OpenAI-compatible API (Groq by default, Ollama for offline use)
 and can run shell commands, read/write files, show system status, open apps
@@ -58,8 +58,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-NAME = "liagent"
-VERSION = "0.9.6"
+NAME = "vyxlm"
+VERSION = "0.9.7"
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -120,8 +120,10 @@ SHELL_TIMEOUT = 90         # seconds
 
 # ── palette ──
 THEMES = {  # accent: prompt/selection · accent2: secondary · glow: spinner/logo end · warn: permission boxes
+    "underground": {"accent": "#e23b4e", "accent2": "#c9a3a8", "glow": "#8f1d2c", "warn": "#e8b04b",
+                    "border": "#262626", "menu": "#2a1216", "about": "black, ash and one red"},
     "ember":  {"accent": "#ff6a1a", "accent2": "#ffb347", "glow": "#ff2e2e", "warn": "#ffd23f",
-               "border": "#6b2d0f", "menu": "#4a1f0a", "about": "orange fire (default)"},
+               "border": "#6b2d0f", "menu": "#4a1f0a", "about": "orange fire"},
     "matrix": {"accent": "#39ff14", "accent2": "#8dff9e", "glow": "#00a83e", "warn": "#e6ff4d",
                "border": "#145c24", "menu": "#0f3d1a", "about": "green phosphor"},
     "amber":  {"accent": "#ffb000", "accent2": "#ffd27a", "glow": "#ff7b00", "warn": "#fff1a8",
@@ -131,7 +133,7 @@ THEMES = {  # accent: prompt/selection · accent2: secondary · glow: spinner/lo
     "blood":  {"accent": "#e0001b", "accent2": "#ff6b6b", "glow": "#7a0010", "warn": "#ffb000",
                "border": "#4d0009", "menu": "#3d0008", "about": "dark red"},
     "mono":   {"accent": "#ffffff", "accent2": "#bdbdbd", "glow": "#7a7a7a", "warn": "#ffd166",
-               "border": "#444444", "menu": "#333333", "about": "black & white"},
+               "border": "#444444", "menu": "#333333", "about": "black & white (default)"},
     "neon":   {"accent": "#ff4fd8", "accent2": "#b388ff", "glow": "#00e5ff", "warn": "#ffb000",
                "border": "#5a2d82", "menu": "#3a1f5d", "about": "pink / violet / cyan"},
 }
@@ -139,13 +141,13 @@ DIM, FAINT = "grey58", "grey39"
 console = Console(highlight=False)
 ACCENT = ACCENT2 = GLOW = WARN = BORDER = MENU_BG = ""
 PT_STYLE = None
-THEME = "ember"
+THEME = "mono"
 
 
 def apply_theme(name):
     """Recolor everything; prompt_toolkit picks it up live through STYLE (a DynamicStyle)."""
     global ACCENT, ACCENT2, GLOW, WARN, BORDER, MENU_BG, PT_STYLE, THEME
-    THEME = name if name in THEMES else "ember"
+    THEME = name if name in THEMES else "mono"
     t = THEMES[THEME]
     ACCENT, ACCENT2, GLOW, WARN, BORDER, MENU_BG = (t["accent"], t["accent2"], t["glow"], t["warn"],
                                                     t["border"], t["menu"])
@@ -165,19 +167,48 @@ def apply_theme(name):
         "group": f"fg:{ACCENT2} bold",
         "opt": "fg:#bcbcbc",
         "hint": "fg:#6c6c6c",
-        "completion-menu": "bg:#141414 fg:#bcbcbc",
+        "completion-menu": "bg:#0e0e0e fg:#9e9e9e",
         "completion-menu.completion.current": f"bg:{MENU_BG} fg:#ffffff bold",
-        "completion-menu.meta.completion": "bg:#141414 fg:#6c6c6c",
+        "completion-menu.meta.completion": "bg:#0e0e0e fg:#5a5a5a",
         "completion-menu.meta.completion.current": f"bg:{MENU_BG} fg:#d0d0d0",
     })
 
 
-apply_theme("ember")
+apply_theme("mono")
 STYLE = DynamicStyle(lambda: PT_STYLE)
 
-_GLYPHS = {"L": ("█  ", "█▄▄"), "I": ("█", "█"), "A": ("▄▀█", "█▀█"), "G": ("█▀▀", "█▄█"),
-           "E": ("█▀▀", "██▄"), "N": ("█▄ █", "█ ▀█"), "T": ("▀█▀", " █ ")}
-LOGO = [" ".join(_GLYPHS[c][row] for c in "LIAGENT") for row in (0, 1)]
+# The logo is NAME in a 3×4 pixel font, two pixel rows per text row in half blocks (▀ ▄ █), so a rename redraws it.
+_FONT = {"a": "011 101 111 101", "b": "110 111 101 111", "c": "111 100 100 111", "d": "110 101 101 110",
+         "e": "111 100 110 111", "f": "111 100 110 100", "g": "111 100 101 111", "h": "101 111 101 101",
+         "i": "1 1 1 1", "j": "001 001 101 111", "k": "101 110 101 101", "l": "100 100 100 111",
+         "m": "10001 11011 10101 10001", "n": "1001 1101 1011 1001", "o": "111 101 101 111", "p": "111 101 111 100",
+         "q": "1110 1010 1010 1111", "r": "111 101 110 101", "s": "011 100 001 110", "t": "111 010 010 010",
+         "u": "101 101 101 111", "v": "101 101 101 010", "w": "10001 10101 10101 01010", "x": "101 101 010 101",
+         "y": "101 101 010 010", "z": "111 001 100 111", "0": "111 101 101 111", "1": "11 01 01 01",
+         "2": "110 001 010 111", "3": "111 011 001 111", "4": "101 101 111 001", "5": "111 110 001 110",
+         "6": "100 111 101 111", "7": "111 001 010 010", "8": "111 111 101 111", "9": "111 101 111 001",
+         "-": "000 111 000 000"}
+
+
+def _logo(name):
+    rows = ["0".join(_FONT.get(c, _FONT["-"]).split()[r] for c in name.lower()) for r in range(4)]
+    cell = {(1, 1): "█", (1, 0): "▀", (0, 1): "▄", (0, 0): " "}
+    return ["".join(cell[rows[2 * j][x] == "1", rows[2 * j + 1][x] == "1"] for x in range(len(rows[0])))
+            for j in (0, 1)]
+
+
+LOGO = _logo(NAME)
+
+
+def logo_color(i):
+    """Colour of logo column i: a left-to-right gradient from the accent to the glow colour."""
+    return blend(ACCENT, GLOW, i / max(len(LOGO[0]) - 1, 1))
+
+
+def logo_text():
+    return Text("\n").join(Text.assemble(*[(ch, f"bold {logo_color(i)}") for i, ch in enumerate(line)])
+                           for line in LOGO)
+
 
 VERBS = [
     "Hacking the mainframe", "Rerouting packets", "Overclocking", "Decrypting", "Compiling thoughts",
@@ -254,9 +285,8 @@ def remote():
 
 
 class Thinking:
-    """Pulsing diamond + shimmering label. Use as a context manager.
+    """A hex counter ticking in front of the label. Use as a context manager.
     The label can change mid-flight (set()); the elapsed time counts from the start of the turn."""
-    FRAMES = "⋄◇◈◆◈◇"
 
     def __init__(self, label=None):
         self.label = label or random.choice(VERBS)
@@ -272,17 +302,10 @@ class Thinking:
         now = time.monotonic()
         t = now - self.anim0
         elapsed = now - (TURN["t0"] or self.anim0)
-        glyph = self.FRAMES[int(t * 9) % len(self.FRAMES)]
-        color = blend(ACCENT, GLOW, (1 + math.sin(t * 3)) / 2)
-        lab = Text()
-        hl = (t * 18) % (len(self.label) + 12) - 6
-        for i, ch in enumerate(self.label):
-            d = abs(i - hl)
-            lab.append(ch, style="bold white" if d < 1.2 else f"bold {color}" if d < 3.5 else ACCENT)
-        out = Text.assemble((glyph, f"bold {color}"), " ")
+        out = Text.assemble((f"0x{int(t * 29) * 48271 % 65536:04x}", f"bold {ACCENT}"), " ")
         if self.badge is not None:
             out += self.badge + Text(" ")
-        out += lab + Text("…", style=ACCENT)
+        out += Text(self.label + "…", style="#cccccc")
         if self.detail:
             out += Text(f"  {self.detail}", style="bold green")
         return out + Text(f"  ({int(elapsed)}s · ctrl+c to stop)", style=FAINT)
@@ -760,7 +783,7 @@ def freellmapi_ready(cfg):
         ("2. ", ACCENT), "tray icon → Open Dashboard → Keys → add keys of free providers\n",
         ("3. ", ACCENT), "tray icon → Copy Key, then /provider → freellmapi again\n",
         ("   On another computer? /provider → custom with its address and key.\n\n", DIM),
-        ("Simpler: pick groq, cerebras or gemini directly; liagent's own /fallback switches "
+        ("Simpler: pick groq, cerebras or gemini directly; vyxlm's own /fallback switches "
          "between them when one hits its limit.", DIM)),
         title="FreeLLMAPI", border_style=BORDER, box=box.ROUNDED, expand=False))
     return False
@@ -1557,7 +1580,7 @@ def learn_add(cmd, why):
     items = items[-500:]
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     LEARN_FILE.write_text(json.dumps(items, indent=1, ensure_ascii=False), encoding="utf-8")
-    lines = ["# liagent cheatsheet", "", "Commands the agent ran for you, with what they do.", ""]
+    lines = ["# vyxlm cheatsheet", "", "Commands the agent ran for you, with what they do.", ""]
     for osname in ("linux", "windows"):
         group = [i for i in items if i["os"] == osname]
         if group:
@@ -1769,7 +1792,7 @@ WHEN = {"temp_above": "CPU temperature above value °C", "temp_below": "CPU temp
         "cpu_above": "CPU load above value %", "battery_below": "battery below value %",
         "disk_above": "disk use above value %", "gpio_low": "GPIO pin reads 0 (a button wired to GND is pressed)",
         "gpio_high": "GPIO pin reads 1", "wifi_lost": "Wi-Fi disconnects", "wifi_back": "Wi-Fi connects",
-        "daily": "every day at value (HH:MM)", "every": "every value minutes", "start": "when liagent starts"}
+        "daily": "every day at value (HH:MM)", "every": "every value minutes", "start": "when vyxlm starts"}
 THEN = {"notify": "message to the user (terminal, web UI, Discord DM): text",
         "speak": "say text aloud", "shell": "run command (approved once, when the reflex is added)",
         "gpio": "set pin to value (0/1)", "ask": "give text to the agent as a request (uses the model)"}
@@ -2027,7 +2050,7 @@ def mesh_ask(cfg, name, question, timeout=240):
         return {401: "That deck rejected the request: different mesh key.", 409: "That deck is busy, try later."}.get(
             e.code, f"That deck answered HTTP {e.code}.")
     except (urllib.error.URLError, OSError) as e:
-        return f"Could not reach {name} at {addr}: {getattr(e, 'reason', e)}. Is it running liagent --serve?"
+        return f"Could not reach {name} at {addr}: {getattr(e, 'reason', e)}. Is it running vyxlm --serve?"
 
 
 # ───────────────────────────── tool schemas ─────────────────────────────
@@ -2091,7 +2114,7 @@ TOOLS += [
        ["name", "when", "then"]),
     fn("list_reflexes", "List the deck's reflexes."),
     fn("remove_reflex", "Delete a reflex by name.", {"name": {"type": "string"}}, ["name"]),
-    fn("list_decks", "Other liagent decks this one can talk to (same mesh key)."),
+    fn("list_decks", "Other vyxlm decks this one can talk to (same mesh key)."),
     fn("ask_deck", "Ask another deck's agent something (e.g. its temperature, or to do a task there). "
                    "Returns its answer.",
        {"name": {"type": "string"}, "question": {"type": "string"}}, ["name", "question"]),
@@ -2490,7 +2513,7 @@ def hud():
         if info.get("throttled"):
             bad = info["throttled"]["undervoltage_now"] or info["throttled"]["throttled_now"]
             g.add_row("PWR", Text("UNDER-VOLTAGE / THROTTLED" if bad else "ok", style="bold red" if bad else "green"))
-        title = gradient(" LIAGENT HUD ") + Text(f" {info.get('hostname', '')} · {datetime.now():%H:%M:%S} ",
+        title = gradient(" VYXLM HUD ") + Text(f" {info.get('hostname', '')} · {datetime.now():%H:%M:%S} ",
                                                   style=DIM)
         return Panel(g, title=title, title_align="left", subtitle=Text(" any key to exit ", style=FAINT),
                      subtitle_align="right", box=box.ROUNDED, border_style=BORDER, padding=(1, 2), expand=False)
@@ -2548,37 +2571,114 @@ def plural(n, word):
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 
-def boot_sequence(agent):
-    """Glitchy logo decode + boot checklist. Skipped with /fx off or when not on a terminal."""
-    if FX["on"] and console.is_terminal:
-        noise = "░▒▓█▀▄■◆"
-        with Live(console=console, transient=True, auto_refresh=False) as live:
-            for f in range(15):
-                p = f / 14
-                frame = []
-                for line in LOGO:
-                    t, n = Text("  "), max(len(line) - 1, 1)
-                    for i, ch in enumerate(line):
-                        col = blend(ACCENT, GLOW, i / n)
-                        if ch == " " or random.random() < p:
-                            t.append(ch, f"bold {col}")
-                        else:
-                            t.append(random.choice(noise), random.choice((col, "grey35", "white")))
-                    frame.append(t)
-                live.update(Text("\n").join(frame), refresh=True)
-                time.sleep(0.035)
-    welcome(agent)
-    checks = [("neural link", f"{agent.provider} · {agent.model}"),
-              ("tools", "shell · files · apps · " + ("" if IS_WIN else "gpio · ") + "voice · wifi"),
-              ("memory", plural(len(memory_load()), "fact")),
-              ("learned", plural(len(learned()), "command"))]
-    for name, val in checks:
-        console.print(Text.assemble(("  [ ", FAINT), ("OK", "bold green"), (" ] ", FAINT),
-                                    (f"{name:<12}", ACCENT2), (val, DIM)))
-        if FX["on"]:
-            time.sleep(0.06)
-    console.print()
+def boot_tasks(agent):
+    """What gets loaded while the tree grows. Each returns the text for its line in the checklist."""
+    def link():
+        u = urllib.parse.urlparse(agent.base_url or "")
+        if not u.hostname:
+            return "no address", False
+        t0 = time.monotonic()
+        try:
+            socket.create_connection((u.hostname, u.port or (443 if u.scheme == "https" else 80)), timeout=2.5).close()
+        except OSError:
+            return f"{agent.provider} · unreachable (offline?)", False
+        return f"{agent.provider} · {agent.model} · {int((time.monotonic() - t0) * 1000)} ms", True
 
+    def store():
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        return plural(len(memory_load()), "fact") + " · " + plural(len(learned()), "learned command"), True
+
+    def reflexes():
+        ReflexEngine()
+        mesh_listen(agent.cfg)
+        n = len(reflexes_load())
+        return plural(n, "rule") + (" · mesh on" if MESH["listening"] else ""), True
+
+    tools = "shell · files · apps · " + ("" if IS_WIN else "gpio · ") + "voice · wifi"
+    return [("link", link), ("memory", store), ("reflexes", reflexes), ("tools", lambda: (tools, True))]
+
+
+def boot_load(tasks, status):
+    for name, fn in tasks:
+        status["now"] = name
+        try:
+            status["done"].append((name, *fn()))
+        except Exception as e:  # a broken extra must not stop the chat from starting
+            status["done"].append((name, f"failed: {e}", False))
+    status["now"] = None
+
+
+class FlyIn:
+    """Boot animation: every cell of the logo flies in from a random spot on the screen and lands in place,
+    white while it moves. Precomputed; frame(t) only places the cells."""
+    FLIGHT, SPREAD = 1.3, 0.7  # seconds one cell flies; the latest start
+
+    def __init__(self, w, h):
+        self.w, self.h = w, h
+        x0, y0 = (w - len(LOGO[0])) // 2, (h - len(LOGO)) // 2
+        self.cells = [(random.uniform(0, w - 1), random.uniform(0, h - 1), x0 + i, y0 + y,
+                       random.uniform(0, self.SPREAD), ch, logo_color(i))
+                      for y, line in enumerate(LOGO) for i, ch in enumerate(line) if ch != " "]
+        self.end = self.SPREAD + self.FLIGHT
+
+    def frame(self, t, status=None):
+        grid = [[(" ", "")] * self.w for _ in range(self.h)]
+        for sx, sy, tx, ty, start, ch, col in self.cells:
+            p = min(1.0, max(0.0, (t - start) / self.FLIGHT))
+            e = 1 - (1 - p) ** 3
+            x, y = round(sx + (tx - sx) * e), round(sy + (ty - sy) * e)
+            if 0 <= x < self.w and 0 <= y < self.h:
+                grid[y][x] = (ch, col if p >= 1 else blend("#ffffff", col, e))
+        rows = []
+        for row in grid:
+            line = Text("  ", no_wrap=True)
+            for ch, style in row:
+                line.append(ch, f"bold {style}" if style else None)
+            rows.append(line)
+        if status is not None:
+            rows.append(Text("  ") + status)
+        return Text("\n").join(rows)
+
+
+def boot_status(status, t):
+    if status["now"] is None:
+        return Text("ready", style=ACCENT)
+    return Text.assemble((f"0x{int(t * 29) * 48271 % 65536:04x} ", ACCENT), (status["now"], DIM))
+
+
+def boot_sequence(agent):
+    """Fly-in boot: the logo's pixels land in place while the extras load in the background, then the checklist.
+    Skipped with /fx off, on a narrow screen or when not on a terminal; any key skips it."""
+    status = {"now": "…", "done": []}
+    tasks = boot_tasks(agent)
+    w, h = min(console.size.width - 4, max(56, len(LOGO[0]) + 8)), 9
+    if FX["on"] and console.is_terminal and w >= len(LOGO[0]) + 4 and console.size.height >= h + 3:
+        loader = threading.Thread(target=boot_load, args=(tasks, status), daemon=True)
+        loader.start()
+        anim = FlyIn(w, h)
+        fps = 30 if (os.cpu_count() or 1) > 1 else 10
+        t0 = time.monotonic()
+        with RawKeys() as keys, Live(console=console, transient=True, auto_refresh=False) as live:
+            try:
+                while True:
+                    t = time.monotonic() - t0
+                    if keys.pressed():
+                        t0 -= max(0, anim.end - t)  # jump to the landed logo, still waiting for the loader
+                        t = time.monotonic() - t0
+                    live.update(anim.frame(t, boot_status(status, t)), refresh=True)
+                    if t >= anim.end + 0.25 and status["now"] is None:
+                        break
+                    time.sleep(1 / fps)
+            except KeyboardInterrupt:
+                pass
+        loader.join()
+    else:
+        boot_load(tasks, status)
+    welcome(agent)
+    for name, val, ok in status["done"]:
+        console.print(Text.assemble(("  ", ""), ("◆ " if ok else "× ", ACCENT if ok else "#d16969"),
+                                    (f"{name:<10}", FAINT), (val, DIM if ok else "#d16969")))
+    console.print()
 
 
 # ───────────────────────────── agent ─────────────────────────────
@@ -2586,7 +2686,7 @@ def boot_sequence(agent):
 class Agent:
     def __init__(self):
         self.cfg = load_config()
-        apply_theme(self.cfg.get("theme", "ember"))
+        apply_theme(self.cfg.get("theme", "mono"))
         FX["on"] = self.cfg.get("fx", (os.cpu_count() or 1) > 1)
         ICONS["style"] = self.cfg.get("icons", ICONS["style"])
         self.tokens = 0       # tokens used this session
@@ -3059,7 +3159,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             if pw:
                 # sudo -A asks a throwaway owner-only script, and only when it really needs the password —
                 # it never goes through the command's stdin, env or output
-                fd, askpass = tempfile.mkstemp(prefix="liagent-askpass-", suffix=".sh")
+                fd, askpass = tempfile.mkstemp(prefix="vyxlm-askpass-", suffix=".sh")
                 os.write(fd, f"#!/bin/sh\ncat <<'__LIAGENT_PW__'\n{pw}\n__LIAGENT_PW__\n".encode())
                 os.close(fd)
                 os.chmod(askpass, 0o700)
@@ -3285,7 +3385,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         key = self.key_for("groq")
         if not key or key == "ollama":
             console.print(f"[{WARN}]✗ voice input uses Whisper on Groq (free). Add a key:[/] "
-                          f"[{ACCENT}]liagent --key groq[/]")
+                          f"[{ACCENT}]vyxlm --key groq[/]")
             return
         try:
             with Thinking("Transcribing"):
@@ -3390,7 +3490,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         rules = [r for r in reflexes_load() if r.get("name") != rule["name"]] + [rule]
         reflexes_save(rules)
         tool_line("Reflex", reflex_text(rule), mark="⚡", style=WARN)
-        return f"Added. It runs whenever liagent is running (chat, --serve or the service). {reflex_text(rule)}"
+        return f"Added. It runs whenever vyxlm is running (chat, --serve or the service). {reflex_text(rule)}"
 
     def tool_list_reflexes(self):
         rules = reflexes_load()
@@ -3411,7 +3511,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         peers = mesh_peers(self.cfg)
         tool_line("Decks", ", ".join(peers) or "none found")
         return "\n".join(f"{n} at {a}" for n, a in peers.items()) or \
-            "No other decks found. They must run liagent --serve with the same mesh key, on the same network."
+            "No other decks found. They must run vyxlm --serve with the same mesh key, on the same network."
 
     def tool_ask_deck(self, name, question):
         if not self.cfg.get("mesh_key"):
@@ -3450,7 +3550,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 cfg["mesh_key"] = secrets.token_urlsafe(16)
                 save_config(cfg)
             tool_line("mesh key", cfg["mesh_key"], mark="◆", style=ACCENT)
-            tool_out("give every deck the same key (/mesh → paste); they need liagent --serve or the service running")
+            tool_out("give every deck the same key (/mesh → paste); they need vyxlm --serve or the service running")
         elif c == 1:
             k = text_input("mesh key", password=True)
             if k:
@@ -3486,7 +3586,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                     "Show the device key and examples",
                     f"Let devices run actions (with y/a/n on the device): {'on' if cfg.get('devices_trust') else 'off'}",
                     "Remove a device", "Start the gateways now (ctrl+c stops)"],
-                   title=f"Devices · {len(devs)} set up · they run with /web, liagent --serve or the service")
+                   title=f"Devices · {len(devs)} set up · they run with /web, vyxlm --serve or the service")
         if c is None:
             return
         if c in (0, 1, 2):
@@ -3610,7 +3710,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             save_config(self.cfg)
             chain = self.fallback_chain()
             tool_line("fallback", ("on · " + (" → ".join([self.cfg.get("provider", "groq")] + chain) if chain else
-                                             "add a key for a second provider (liagent --key) to have somewhere "
+                                             "add a key for a second provider (vyxlm --key) to have somewhere "
                                              "to switch to")) if self.cfg["fallback"] else "off", mark="↻")
         elif cmd == "mesh":
             self.mesh_menu()
@@ -3676,12 +3776,12 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             if arg in THEMES:
                 apply_theme(arg)
             else:
-                c = choose([f"{n:<8} {THEMES[n]['about']}" for n in names], title="Theme · live preview",
+                c = choose([f"{n:<12} {THEMES[n]['about']}" for n in names], title="Theme · live preview",
                            start=names.index(old), on_move=lambda i: apply_theme(names[i]))
                 apply_theme(names[c] if c is not None else old)
             self.cfg["theme"] = THEME
             save_config(self.cfg)
-            console.print(Text("\n").join(gradient(line) for line in LOGO))
+            console.print(logo_text())
             tool_line("theme", THEME)
         elif cmd == "undo":
             self.undo()
@@ -4355,7 +4455,7 @@ def discord_api(token, method, path, body=None):
     req = urllib.request.Request(DISCORD_API + path, method=method,
                                  data=None if body is None else json.dumps(body).encode(),
                                  headers={"Authorization": f"Bot {token}", "Content-Type": "application/json",
-                                          "User-Agent": f"DiscordBot (https://github.com/Kuloka/liagent, {VERSION})"})
+                                          "User-Agent": f"DiscordBot (https://github.com/Kuloka/vyxlm, {VERSION})"})
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
@@ -4484,7 +4584,7 @@ class Discord:
             except WSClosed as e:
                 if e.code in (4004, 4010, 4011, 4012, 4013, 4014):
                     fail(f"[red]✗ discord: closed with {e.code}[/] — " +
-                         ("bad token: liagent --discord reset" if e.code == 4004 else "can't reconnect"))
+                         ("bad token: vyxlm --discord reset" if e.code == 4004 else "can't reconnect"))
                     return
             except Exception as e:
                 if self.alive:
@@ -5041,7 +5141,7 @@ def serve(agent, web_port=None, discord=False):
         try:
             srv, urls = start_web(hub, web_port)
         except OSError as e:
-            fail(f"[red]✗ web UI: port {web_port} — {escape(str(e))}[/]  try: liagent --web 8080")
+            fail(f"[red]✗ web UI: port {web_port} — {escape(str(e))}[/]  try: vyxlm --web 8080")
             return
         rows += [("web", urls[0])] + [("", u) for u in urls[1:3]]
     if discord:
@@ -5112,35 +5212,38 @@ def serve(agent, web_port=None, discord=False):
 def install_service(args):
     """A systemd user service so the deck answers on Discord / the web from boot, no terminal needed."""
     if IS_WIN:
-        console.print("systemd services are Linux-only. On Windows run: liagent --serve")
+        console.print("systemd services are Linux-only. On Windows run: vyxlm --serve")
         return
     unit_dir = Path.home() / ".config" / "systemd" / "user"
     unit_dir.mkdir(parents=True, exist_ok=True)
-    exe = shutil.which("liagent") or f"{sys.executable} {Path(__file__).resolve()}"
-    (unit_dir / "liagent.service").write_text(
+    exe = shutil.which("vyxlm") or f"{sys.executable} {Path(__file__).resolve()}"
+    (unit_dir / "vyxlm.service").write_text(
         f"[Unit]\nDescription={NAME} remote (web UI + Discord)\nAfter=network-online.target\n\n"
         f"[Service]\nExecStart={exe} --serve {' '.join(args)}\nRestart=on-failure\nRestartSec=10\n"
         f"Environment=PYTHONUNBUFFERED=1\n\n[Install]\nWantedBy=default.target\n")
-    for cmd in (["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "liagent"]):
+    if (unit_dir / "liagent.service").exists():  # the service from before the rename would hold the same port
+        run_quiet(["systemctl", "--user", "disable", "--now", "liagent"])
+        (unit_dir / "liagent.service").unlink()
+    for cmd in (["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "vyxlm"]):
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode:
             fail(f"[red]✗ {' '.join(cmd)}:[/] {escape(r.stderr.strip())}")
             return
-    tool_line("service", "liagent --serve runs in the background now", mark="✓", style="green")
-    tool_out("logs: journalctl --user -u liagent -f   ·   stop: systemctl --user disable --now liagent\n"
+    tool_line("service", "vyxlm --serve runs in the background now", mark="✓", style="green")
+    tool_out("logs: journalctl --user -u vyxlm -f   ·   stop: systemctl --user disable --now vyxlm\n"
              f"start at boot without logging in: sudo loginctl enable-linger {getpass.getuser()}")
 
 
 LOCKED_HTML = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
-<title>liagent</title><body style="background:#0b0908;color:#aaa;font:15px ui-monospace,monospace;padding:2em">
-<p style="color:#ff6a1a">◆ liagent</p><p>Locked. Open the link the deck printed (it ends with <b>?t=…</b>).</p>"""
+<title>vyxlm</title><body style="background:#0b0908;color:#aaa;font:15px ui-monospace,monospace;padding:2em">
+<p style="color:#e23b4e">◆ vyxlm</p><p>Locked. Open the link the deck printed (it ends with <b>?t=…</b>).</p>"""
 
 
 WEB_HTML = r"""<!doctype html><html lang=en><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name=theme-color content="#0a0a0a"><title>liagent</title>
+<meta name=theme-color content="#070707"><title>vyxlm</title>
 <style>
-:root{--a:#ff6a1a;--bg:#0a0a0a;--t:#d4d4d4;--d:#6e6e6e;--l:#262626}
+:root{--a:#e23b4e;--bg:#070707;--t:#cfcfcf;--d:#666;--l:#1f1f1f}
 *{box-sizing:border-box}html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--t);font:14px/1.6 ui-monospace,"JetBrains Mono","Cascadia Code",Menlo,Consolas,monospace;
 display:flex;flex-direction:column}
@@ -5180,7 +5283,7 @@ kbd{font:inherit}
 #menu div{display:flex;gap:2ch;padding:1px 12px;cursor:pointer}#menu div.on{background:#1a1a1a}
 #menu b{color:var(--t);font-weight:500;min-width:9ch}#menu span{color:var(--d)}
 </style></head><body>
-<header class=w><span><b>liagent</b> <span id=ver></span></span><span id=host></span></header>
+<header class=w><span><b>vyxlm</b> <span id=ver></span></span><span id=host></span></header>
 <main id=m><div class=w id=log></div></main>
 <footer class=w><div id=busy><i>●</i> <span id=bl></span> <span id=bt></span> · esc to stop</div>
 <div id=menu></div><form id=f><span>&gt;</span><textarea id=q rows=1 autocomplete=off autofocus></textarea></form>
@@ -5265,15 +5368,17 @@ connect();state();setInterval(state,3000);
 
 
 def welcome(agent):
-    logo = Text("\n").join(gradient(line) for line in LOGO)
+    logo = logo_text()
     info = Text.assemble(
-        ("terminal agent ", "bold"), (f"v{VERSION}", FAINT), ("\n", ""),
+        (NAME, f"bold {ACCENT}"), (f" v{VERSION}", FAINT), ("\n", ""),
         (f"{agent.provider} · ", DIM), (agent.model, ACCENT2), ("\n", ""),
         (short_path(agent.cwd), FAINT),
     )
     g = Table.grid(padding=(0, 3))
-    g.add_row(logo, info)
-    console.print(Panel(g, box=box.ROUNDED, border_style=BORDER, padding=(0, 2), expand=False))
+    g.add_row(Text(""), logo, info)
+    console.print()
+    console.print(g)
+    console.print(Text("  " + "─" * min(60, console.size.width - 4), style="#262626"))
     console.print(Text("  / commands · tab complete · ctrl+c stop · ctrl+d quit", style=FAINT))
     if IS_WIN:
         console.print(Text("  windows mode: PowerShell instead of bash, no GPIO", style=FAINT))
@@ -5283,12 +5388,12 @@ def welcome(agent):
 def main():
     args = sys.argv[1:]
     if args and args[0] in ("-h", "--help"):
-        console.print("liagent                 start the chat\n"
-                      "liagent --key [name]    pick a provider (menu) or name one, and set its key\n"
-                      "liagent --web [port]    web UI for your phone (default port 8765)\n"
-                      "liagent --discord       Discord bot (first run asks for the token; 'reset' for a new one)\n"
-                      "liagent --serve [port]  web UI + Discord + devices (if set up), no chat in the terminal\n"
-                      "liagent --service       run --serve in the background from boot (systemd)\n"
+        console.print("vyxlm                 start the chat\n"
+                      "vyxlm --key [name]    pick a provider (menu) or name one, and set its key\n"
+                      "vyxlm --web [port]    web UI for your phone (default port 8765)\n"
+                      "vyxlm --discord       Discord bot (first run asks for the token; 'reset' for a new one)\n"
+                      "vyxlm --serve [port]  web UI + Discord + devices (if set up), no chat in the terminal\n"
+                      "vyxlm --service       run --serve in the background from boot (systemd)\n"
                       f"providers: {', '.join(PROVIDERS)}", markup=False, soft_wrap=True)
         return
     if args and args[0] == "--key":
@@ -5307,7 +5412,7 @@ def main():
         prov = cfg.get("provider", "groq")
         env = PROVIDERS.get(prov, {}).get("env_key")
         if not sys.stdin.isatty() and env and not (os.environ.get(env) or cfg.get("keys", {}).get(prov)):
-            console.print("No API key and no terminal to ask for one: run `liagent --key` first.")
+            console.print("No API key and no terminal to ask for one: run `vyxlm --key` first.")
             sys.exit(1)
         if mode == "--discord" and rest[:1] == ["reset"]:
             discord_setup(cfg, reset=True)
@@ -5352,8 +5457,6 @@ def main():
         completer=SlashCompleter(), complete_while_typing=True,
         style=STYLE, bottom_toolbar=agent.toolbar, key_bindings=keys,
     )
-    ReflexEngine()
-    mesh_listen(agent.cfg)
     while True:
         while asks:
             text = asks.popleft()
@@ -5383,7 +5486,7 @@ def main():
         console.print()
     for dev in _gpio.values():
         dev.close()
-    console.print(Text("liagent offline.", style=FAINT))
+    console.print(Text("vyxlm offline.", style=FAINT))
 
 
 if __name__ == "__main__":
