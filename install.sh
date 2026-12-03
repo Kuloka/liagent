@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# liagent installer for a Raspberry Pi — any model (Zero … 5, 32/64-bit) on any Debian-based OS:
+# vyxlm installer for a Raspberry Pi — any model (Zero … 5, 32/64-bit) on any Debian-based OS:
 # Raspberry Pi OS (Bullseye+), Kali Linux, Ubuntu, DietPi… Core needs only pure-Python packages.
 set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
 if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 8))'; then
-  echo "liagent needs Python 3.8+."; exit 1
+  echo "vyxlm needs Python 3.8+."; exit 1
 fi
 
 echo ">> system packages for $(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-this system}")"
 sudo apt-get update
 # Only ask apt for packages this distro actually has (Kali has no python3-lgpio, etc.).
-# liagent itself is standard-library only; these are for GPIO, Wi-Fi and voice.
+# vyxlm itself is standard-library only; these are for GPIO, Wi-Fi and voice.
 WANT="python3-venv python3-gpiozero python3-lgpio wireless-tools alsa-utils espeak-ng"
 HAVE=""
 for p in $WANT; do apt-cache show "$p" >/dev/null 2>&1 && HAVE="$HAVE $p"; done
@@ -33,7 +33,7 @@ if ls /dev/gpiochip* >/dev/null 2>&1; then
     echo ">> GPIO access for $USER"
     sudo groupadd -f gpio
     echo 'SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"' | \
-      sudo tee /etc/udev/rules.d/60-liagent-gpio.rules >/dev/null
+      sudo tee /etc/udev/rules.d/60-vyxlm-gpio.rules >/dev/null
     sudo usermod -aG gpio "$USER"
     sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=gpio || true
     echo "   GPIO works after you log out and back in (or reboot)"
@@ -41,8 +41,8 @@ if ls /dev/gpiochip* >/dev/null 2>&1; then
 fi
 
 ARCH="$(uname -m)"
-if [ "$ARCH" = "aarch64" ] && [ "${LIAGENT_NO_PIPER:-0}" != "1" ]; then
-  echo ">> nicer offline voice (64-bit only, ~100 MB; skip with LIAGENT_NO_PIPER=1)"
+if [ "$ARCH" = "aarch64" ] && [ "${VYXLM_NO_PIPER:-0}" != "1" ]; then
+  echo ">> nicer offline voice (64-bit only, ~100 MB; skip with VYXLM_NO_PIPER=1)"
   "$DIR/.venv/bin/pip" install -q -r "$DIR/requirements-voice.txt" || echo "   piper failed - espeak-ng voice is used instead"
 fi
 
@@ -66,15 +66,15 @@ PY
   echo ">> Groq key imported"
 fi
 
-echo ">> command 'liagent'"
+echo ">> command 'vyxlm'"
 mkdir -p "$HOME/.local/bin"
-cat > "$HOME/.local/bin/liagent" <<EOS
+cat > "$HOME/.local/bin/vyxlm" <<EOS
 #!/usr/bin/env bash
 # lgpio drops helper files in the working dir; keep them out of the user's folders
 export LG_WD="\${XDG_RUNTIME_DIR:-/tmp}"
 exec "$DIR/.venv/bin/python" "$DIR/agent.py" "\$@"
 EOS
-chmod +x "$HOME/.local/bin/liagent"
+chmod +x "$HOME/.local/bin/vyxlm"
 
 if ! echo "$PATH" | grep -q "$HOME/.local/bin"; then
   echo 'export PATH="$HOME/.local/bin:$PATH"' >> "$HOME/.bashrc"
@@ -82,6 +82,6 @@ if ! echo "$PATH" | grep -q "$HOME/.local/bin"; then
 fi
 
 echo
-echo "Done! Run:  liagent"
-[ -f "$HOME/.config/deck-agent/config.json" ] || echo "Set your key first:  liagent --key"
+echo "Done! Run:  vyxlm"
+[ -f "$HOME/.config/deck-agent/config.json" ] || echo "Set your key first:  vyxlm --key"
 echo "Test voice without a mic:  /talk $DIR/samples/en_cpu_temp.wav"

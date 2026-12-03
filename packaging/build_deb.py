@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Build liagent_all.deb from the last git commit, in pure Python (no dpkg needed — works on Windows and in CI).
+"""Build vyxlm_all.deb from the last git commit, in pure Python (no dpkg needed — works on Windows and in CI).
 
     python packaging/build_deb.py [out_dir]
 
-The package is architecture-independent: it installs agent.py into /usr/lib/liagent and a `liagent` command,
-and needs nothing but python3: liagent uses the standard library only. No API key is ever included.
+The package is architecture-independent: it installs agent.py into /usr/lib/vyxlm and a `vyxlm` command,
+and needs nothing but python3: vyxlm uses the standard library only. No API key is ever included.
 """
-import lzma
+import gzip
 import hashlib
+import lzma
 import io
 import re
 import subprocess
@@ -16,19 +17,25 @@ import tarfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from pack import pack  # noqa: E402
+
 ROOT = Path(__file__).resolve().parent.parent
 NOW = int(time.time())
 
-CONTROL = """Package: liagent
+CONTROL = """Package: vyxlm
 Version: {version}
 Architecture: all
 Maintainer: Kuloka <282323404+Kuloka@users.noreply.github.com>
 Depends: python3 (>= 3.8)
+Replaces: liagent
+Conflicts: liagent
+Provides: liagent
 Recommends: alsa-utils, espeak-ng, wireless-tools, python3-gpiozero
 Suggests: python3-lgpio, python3-psutil
 Section: utils
 Priority: optional
-Homepage: https://github.com/Kuloka/liagent
+Homepage: https://github.com/Kuloka/vyxlm
 Installed-Size: {size_kb}
 Description: terminal AI agent for Raspberry Pi cyberdecks
  Chat with an AI in the terminal that runs shell commands (each behind a
@@ -41,7 +48,7 @@ Description: terminal AI agent for Raspberry Pi cyberdecks
 LAUNCHER = """#!/bin/sh
 # lgpio drops helper files in the working dir; keep them out of the user's folders
 export LG_WD="${XDG_RUNTIME_DIR:-/tmp}"
-exec python3 /usr/lib/liagent/agent.py "$@"
+exec python3 /usr/lib/vyxlm/agent.py "$@"
 """
 
 # GPIO access for the installing user. Raspberry Pi OS ships its own rules; Kali & co. don't.
@@ -50,27 +57,27 @@ set -e
 if [ "$1" = "configure" ] && ls /dev/gpiochip* >/dev/null 2>&1; then
   getent group gpio >/dev/null || groupadd --system gpio
   if ! grep -rqs gpiochip /etc/udev/rules.d /lib/udev/rules.d /usr/lib/udev/rules.d; then
-    echo 'SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"' > /etc/udev/rules.d/60-liagent-gpio.rules
+    echo 'SUBSYSTEM=="gpio", KERNEL=="gpiochip*", GROUP="gpio", MODE="0660"' > /etc/udev/rules.d/60-vyxlm-gpio.rules
     udevadm control --reload-rules >/dev/null 2>&1 || true
     udevadm trigger --subsystem-match=gpio >/dev/null 2>&1 || true
   fi
   if [ -n "$SUDO_USER" ] && [ "$SUDO_USER" != "root" ] && ! id -nG "$SUDO_USER" | grep -qw gpio; then
-    usermod -aG gpio "$SUDO_USER" && echo "liagent: added $SUDO_USER to the gpio group (log in again for GPIO)"
+    usermod -aG gpio "$SUDO_USER" && echo "vyxlm: added $SUDO_USER to the gpio group (log in again for GPIO)"
   fi
 fi
-echo "liagent installed. Set a key:  liagent --key     Run:  liagent"
+echo "vyxlm installed. Set a key:  vyxlm --key     Run:  vyxlm"
 exit 0
 """
 
 POSTRM = """#!/bin/sh
 set -e
-if [ "$1" = "purge" ]; then rm -f /etc/udev/rules.d/60-liagent-gpio.rules; fi
+if [ "$1" = "purge" ]; then rm -f /etc/udev/rules.d/60-vyxlm-gpio.rules; fi
 exit 0
 """
 
 COPYRIGHT = """Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Upstream-Name: liagent
-Source: https://github.com/Kuloka/liagent
+Upstream-Name: vyxlm
+Source: https://github.com/Kuloka/vyxlm
 
 Files: *
 Copyright: Kuloka
@@ -111,14 +118,14 @@ def main():
     out_dir.mkdir(parents=True, exist_ok=True)
     agent = git_show("agent.py")
     version = re.search(rb'VERSION = "([^"]+)"', agent).group(1).decode()
-    files = {"usr/lib/liagent/agent.py": (agent, 0o644),
-             "usr/bin/liagent": (LAUNCHER.encode(), 0o755),
-             "usr/share/doc/liagent/copyright": (COPYRIGHT.encode(), 0o644),
-             "usr/share/doc/liagent/README.md": (git_show("README.md"), 0o644),
-             "usr/share/doc/liagent/DEVICES.md": (git_show("DEVICES.md"), 0o644)}
-    for wav in subprocess.run(["git", "ls-files", "samples"], cwd=ROOT, capture_output=True, text=True,
-                              check=True).stdout.split():
-        files[f"usr/lib/liagent/{wav}"] = (git_show(wav), 0o644)
+    packed, raw, _ = pack(agent)  # self-extracting: about a quarter of the source
+    doc = lambda name: gzip.compress(git_show(name), 9, mtime=NOW)  # noqa: E731  (Debian ships docs gzipped)
+    files = {"usr/lib/vyxlm/agent.py": (packed, 0o644),
+             "usr/bin/vyxlm": (LAUNCHER.encode(), 0o755),
+             "usr/share/doc/vyxlm/copyright": (COPYRIGHT.encode(), 0o644),
+             "usr/share/doc/vyxlm/README.md.gz": (doc("README.md"), 0o644),
+             "usr/share/doc/vyxlm/DEVICES.md.gz": (doc("DEVICES.md"), 0o644)}
+    # the voice samples stay out of this edition: /talk takes any .wav you record
 
     dirs = sorted({str(Path(p).parent).replace("\\", "/") for p in files} |
                   {"usr", "usr/lib", "usr/share", "usr/share/doc", "usr/bin"})
@@ -135,9 +142,10 @@ def main():
 
     deb = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n") + \
         ar_member("control.tar.xz", tar_xz(control_entries)) + ar_member("data.tar.xz", tar_xz(data_entries))
-    out = out_dir / ("liagent-zero_all.deb" if "zero" in version else "liagent_all.deb")
+    out = out_dir / ("vyxlm-zero_all.deb" if "zero" in version else "vyxlm_all.deb")
     out.write_bytes(deb)
-    print(f"{out}  v{version}  {len(deb) // 1024} KB  ({len(files)} files)")
+    print(f"{out}  v{version}  {len(deb) // 1024} KB, {size_kb} KB installed  ({len(files)} files; agent {raw // 1024} KB packed "
+          f"to {len(packed) // 1024} KB)")
 
 
 if __name__ == "__main__":

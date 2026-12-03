@@ -1,4 +1,4 @@
-# liagent installer for Windows
+# vyxlm installer for Windows
 # Run:  powershell -ExecutionPolicy Bypass -File install.ps1
 $ErrorActionPreference = "Stop"
 $Dir = $PSScriptRoot
@@ -12,9 +12,9 @@ Write-Host ">> voice (optional)"
 & "$Dir\.venv\Scripts\python.exe" -m pip install -q -r "$Dir\requirements-voice.txt"
 if ($LASTEXITCODE -ne 0) { Write-Host "   voice packages failed - everything else works" }
 
-Write-Host ">> launcher liagent.cmd"
+Write-Host ">> launcher vyxlm.cmd"
 $launcher = "@echo off`r`nset PYTHONUTF8=1`r`n`"%~dp0.venv\Scripts\python.exe`" `"%~dp0agent.py`" %*`r`nif errorlevel 1 pause`r`n"
-[IO.File]::WriteAllText("$Dir\liagent.cmd", $launcher)
+[IO.File]::WriteAllText("$Dir\vyxlm.cmd", $launcher)
 
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 if (-not $userPath) { $userPath = "" }
@@ -25,5 +25,5 @@ if (($userPath -split ";") -notcontains $Dir) {
 
 Write-Host ""
 Write-Host "Done. In a NEW terminal:"
-Write-Host "  liagent --key   (pick a provider, paste its key; input is hidden)"
-Write-Host "  liagent"
+Write-Host "  vyxlm --key   (pick a provider, paste its key; input is hidden)"
+Write-Host "  vyxlm"
