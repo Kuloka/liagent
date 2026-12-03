@@ -12,6 +12,8 @@ import filecmp
 import getpass
 import hashlib
 import hmac
+import html
+import html.parser
 import http.server
 import io
 import json
@@ -44,7 +46,7 @@ from pathlib import Path
 
 
 NAME = "vyxlm"
-VERSION = "0.9.7-zero"  # the zero-dependency edition; main has the rich + prompt_toolkit one
+VERSION = "0.10.0-zero"  # the zero-dependency edition; main has the rich + prompt_toolkit one
 APP = "deck-agent"  # config folder name — kept stable so the saved key survives renames
 IS_WIN = sys.platform == "win32"
 if IS_WIN:
@@ -1227,6 +1229,7 @@ COMMANDS = {
     "/talk": "speak to it (or ctrl+space / F2)",
     "/speak": "read replies aloud on/off",
     "/learn": "quiz + your command cheatsheet",
+    "/skills": "what it taught itself: skills + lessons",
     "/undo": "revert the last file change",
     "/theme": "change colors",
     "/rain": "screensaver",
@@ -3149,6 +3152,169 @@ TOOLS += [
 ]
 
 
+# ───────────────────────────── self-learning ─────────────────────────────
+# Skills: recipes for tasks that worked, so next time it does them right away instead of figuring them out again.
+# Lessons: "X failed on this deck, Y works" — mistakes it should not repeat. Both are plain JSON on the deck,
+# found by word overlap (no embeddings, no extra model calls).
+
+SKILLS_FILE = DATA_DIR / "skills.json"
+LESSONS_FILE = DATA_DIR / "lessons.json"
+MAX_SKILLS, MAX_LESSONS = 80, 40
+WORD_RE = re.compile(r"[\w\-]{3,}", re.UNICODE)
+
+
+def _json_list(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _json_save(path, items):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(items, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+def skills_load():
+    return _json_list(SKILLS_FILE)
+
+
+def lessons_load():
+    return _json_list(LESSONS_FILE)
+
+
+def _words(text):
+    # crude stemming: the first 5 letters, so "wifi"/"wi-fi", "подключи"/"подключение" still meet
+    return {w.lower().replace("-", "")[:5] for w in WORD_RE.findall(text or "")}
+
+
+def skills_match(text, limit=2):
+    """Skills whose name / trigger share words with the request, best first."""
+    want = _words(text)
+    if not want:
+        return []
+    scored = []
+    for s in skills_load():
+        have = _words(s["name"] + " " + s.get("when", ""))
+        hit = len(want & have)
+        if hit >= 2 or (hit == 1 and len(have) <= 3):
+            scored.append((hit, s.get("uses", 0), s))
+    scored.sort(key=lambda x: (-x[0], -x[1]))
+    return [s for _, _, s in scored[:limit]]
+
+
+TOOLS += [
+    fn("save_skill", "Save a skill: a recipe for a task you just finished successfully, so next time you do it "
+                     "right away. Save it when the task took several steps, worked, and is likely to come up again "
+                     "(setting something up, fixing a recurring problem, a routine). Not for one-off questions. "
+                     "Same name = update the recipe.",
+       {"name": {"type": "string", "description": "short name, e.g. 'connect to hidden wifi'"},
+        "when": {"type": "string", "description": "when to use it, with the words the user would say"},
+        "steps": {"type": "array", "items": {"type": "string"},
+                  "description": "what worked, in order: exact commands and the checks between them"}},
+       ["name", "when", "steps"]),
+    fn("save_lesson", "Save a lesson after a mistake: something failed on this deck and you found what works "
+                      "(a missing package, a wrong path, a flag this OS lacks). One short line each.",
+       {"mistake": {"type": "string", "description": "what failed, e.g. 'vcgencmd: command not found on Kali'"},
+        "fix": {"type": "string", "description": "what works instead"}},
+       ["mistake", "fix"]),
+    fn("use_skill", "Load the full steps of a skill you learned earlier (the names are in the system prompt).",
+       {"name": {"type": "string"}}, ["name"]),
+    fn("web_search", "Search the web (DuckDuckGo). Use it for error messages, docs, how-tos and anything recent "
+                     "you are not sure about. Returns titles, links and snippets; read a page with read_url.",
+       {"query": {"type": "string"}}, ["query"]),
+    fn("read_url", "Read a web page as plain text (docs, a README, a forum answer).",
+       {"url": {"type": "string"}}, ["url"]),
+]
+
+
+# ───────────────────────────── web ─────────────────────────────
+
+WEB_UA = f"{NAME}/{VERSION} (+https://github.com/Kuloka/vyxlm)"
+
+
+class _Text(html.parser.HTMLParser):
+    """HTML → readable text: drops scripts/styles/nav, keeps line breaks at block ends."""
+    SKIP = {"script", "style", "noscript", "svg", "nav", "footer", "header", "form", "button", "iframe"}
+    BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "section", "article", "td"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.out, self.skip, self.title, self._in_title = [], 0, "", False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.SKIP:
+            self.skip += 1
+        elif tag == "title":
+            self._in_title = True
+        elif tag in self.BLOCK:
+            self.out.append("\n")
+        if tag == "li":
+            self.out.append("- ")
+
+    def handle_endtag(self, tag):
+        if tag in self.SKIP:
+            self.skip = max(0, self.skip - 1)
+        elif tag == "title":
+            self._in_title = False
+        elif tag in self.BLOCK:
+            self.out.append("\n")
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+        elif not self.skip:
+            self.out.append(data)
+
+    def text(self):
+        lines = (re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in "".join(self.out).split("\n"))
+        return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def http_get(url, data=None, timeout=15):
+    req = urllib.request.Request(url, data=data, headers={"User-Agent": WEB_UA, "Accept-Language": "en,ru;q=0.8"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        raw = r.read(3_000_000)
+        charset = r.headers.get_content_charset() or "utf-8"
+        return raw.decode(charset, errors="replace"), r.headers.get_content_type()
+
+
+def _untag(s):
+    return html.unescape(re.sub(r"<[^>]+>", "", s or "")).strip()
+
+
+def web_search(query, n=6):
+    """DuckDuckGo Lite: plain HTML, no key, no JavaScript."""
+    page, _ = http_get("https://lite.duckduckgo.com/lite/?" + urllib.parse.urlencode({"q": query}))
+    results = []
+    for chunk in re.split(r"(?=<a[^>]*class='result-link')", page)[1:]:
+        m = re.match(r"""<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>""", chunk, re.S)
+        if not m:
+            continue
+        href, title = html.unescape(m.group(1)), m.group(2)
+        if "uddg=" in href:  # DuckDuckGo redirect link → the real address
+            href = urllib.parse.unquote(href.split("uddg=")[1].split("&")[0])
+        if "duckduckgo.com/y.js" in href or not href.startswith("http"):  # ads
+            continue
+        snip = re.search(r"class='result-snippet'[^>]*>(.*?)</td>", chunk, re.S)
+        results.append((_untag(title), href, re.sub(r"\s+", " ", _untag(snip.group(1))) if snip else ""))
+        if len(results) >= n:
+            break
+    return results
+
+
+def read_url(url):
+    if not re.match(r"https?://", url):
+        url = "https://" + url
+    body, ctype = http_get(url)
+    if ctype in ("text/plain", "text/markdown", "application/json") or not re.search(r"<html|<body|<p[ >]", body[:5000], re.I):
+        return "", body.strip()
+    p = _Text()
+    p.feed(body)
+    return p.title.strip(), p.text()
+
+
 # ───────────────────────────── live screens: shared bits ─────────────────────────────
 
 FX = {"on": True}  # animations; /fx toggles, off by default on single-core Pis
@@ -3581,7 +3747,8 @@ def boot_tasks(agent):
 
     def store():
         DATA_DIR.mkdir(parents=True, exist_ok=True)
-        return plural(len(memory_load()), "fact") + " · " + plural(len(learned()), "learned command"), True
+        return " · ".join([plural(len(memory_load()), "fact"), plural(len(skills_load()), "skill"),
+                           plural(len(lessons_load()), "lesson"), plural(len(learned()), "command")]), True
 
     def reflexes():
         ReflexEngine()
@@ -3589,7 +3756,7 @@ def boot_tasks(agent):
         n = len(reflexes_load())
         return plural(n, "rule") + (" · mesh on" if MESH["listening"] else ""), True
 
-    tools = "shell · files · apps · " + ("" if IS_WIN else "gpio · ") + "voice · wifi"
+    tools = "shell · files · apps · web · " + ("" if IS_WIN else "gpio · ") + "voice · wifi"
     return [("link", link), ("memory", store), ("reflexes", reflexes), ("tools", lambda: (tools, True))]
 
 
@@ -3827,6 +3994,27 @@ class Agent:
             return rule
         return rule + "\n\nWhat you remember from earlier sessions:\n" + "\n".join(f"- {f['text']}" for f in facts)
 
+    def learning_block(self):
+        """Self-learning: lessons always, skill names always, the full recipe of skills that fit this request."""
+        out = ("\n\nSelf-learning:\n- After a multi-step task that worked and may come up again, save it with "
+               "save_skill (one line to the user, e.g. 'saved as a skill'). When something failed and you found "
+               "the fix, save it with save_lesson. If a saved skill or lesson turned out wrong, save the corrected "
+               "one under the same name / mistake.")
+        lessons = [x for x in lessons_load() if x.get("os") in (None, "windows" if IS_WIN else "linux")]
+        if lessons:
+            out += "\n\nLessons from earlier mistakes on this machine (follow them):\n" + "\n".join(
+                f"- {x['mistake']} → {x['fix']}" for x in lessons[-25:])
+        skills = skills_load()
+        if skills:
+            out += "\n\nSkills you learned (load one with use_skill): " + "; ".join(
+                f"{s['name']} ({s.get('when', '')[:60]})" for s in skills[-40:])
+        ask = next((m["content"] for m in reversed(self.messages)
+                    if m["role"] == "user" and isinstance(m["content"], str)), "")
+        for s in skills_match(ask):
+            out += f"\n\nThis request looks like your skill '{s['name']}'. What worked last time:\n" + "\n".join(
+                f"{i}. {st}" for i, st in enumerate(s["steps"], 1))
+        return out
+
     def system_prompt(self):
         head = (f"User: {getpass.getuser()}, host: {socket.gethostname()}. Now: {datetime.now():%Y-%m-%d %H:%M}. "
                 f"Working directory for commands: {self.cwd}.")
@@ -3847,6 +4035,7 @@ Behaviour:
   never run_shell - run_shell blocks until the program exits.
 - Destructive actions (deleting folders, formatting, system config) only when explicitly asked, with a warning.
 - If a tool fails, figure out why and retry differently. Never invent command output.
+- An error you don't recognise, or something recent / version-specific: web_search it before guessing.
 - If the user declined an action, don't repeat it - follow their comment or ask."""
         if IS_WIN:
             return f"""You are {NAME}, an AI agent in a terminal. Right now you run on the user's Windows PC
@@ -3856,7 +4045,7 @@ No admin rights - if needed, tell the user. Install apps with
 `winget install --id <id> -e --accept-source-agreements --accept-package-agreements`.
 To open an app: list_apps, then open_app with the id. Files, folders, URLs and `ms-settings:` also go to open_app.
 The user is learning Linux / Raspberry Pi: answer questions about them, but commands here are PowerShell.
-{common}{self.memory_block()}"""
+{common}{self.memory_block()}{self.learning_block()}"""
         distro = os_name()
         kali = ("\nThis is Kali Linux: no raspi-config, vcgencmd may be missing; manage Wi-Fi with nmcli, services "
                 "with systemctl. Don't run offensive security tools against networks or devices the user doesn't "
@@ -3870,7 +4059,7 @@ Use sudo normally when needed: if it wants a password, the app asks the user for
 Non-interactive commands only: `top -bn1`, `apt -y`, `systemctl --no-pager`, `journalctl --no-pager -n 50`.
 To open an app: list_apps, then open_app with the id. Files and URLs also go to open_app.
 GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that pins are 3.3 V, not 5 V.
-{common}{self.memory_block()}"""
+{common}{self.memory_block()}{self.learning_block()}"""
 
     # -- history --
     def trimmed(self):
@@ -4008,6 +4197,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             sent = "[" + " ".join(self.notes) + "]\n" + text
             self.notes.clear()
         self.messages.append({"role": "user", "content": sent})
+        self.trace = []  # (tool name, worked?) this turn: feeds the self-learning nudge
         try:
             for _ in range(MAX_TOOL_STEPS):
                 self.check_stop()
@@ -4033,6 +4223,7 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
                 if not calls:
                     if self.cfg.get("speak") and content and not remote():
                         speak(content)
+                    self.reflect()
                     return
                 for tc in entry["tool_calls"]:
                     self.check_stop()
@@ -4100,12 +4291,35 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         if handler is None:
             return f"Error: no tool named {name}"
         try:
-            return handler(**args)
+            result = handler(**args)
         except TypeError as e:
-            return f"Argument error: {e}"
+            result = f"Argument error: {e}"
         except Exception as e:
             tool_out(f"{type(e).__name__}: {e}", style="red")
-            return f"Error: {type(e).__name__}: {e}"
+            result = f"Error: {type(e).__name__}: {e}"
+        text = str(result)
+        worked = not text.startswith(("Error", "Argument error", "The user declined", "Timed out")) and \
+            not (text.startswith("exit code ") and not text.startswith("exit code 0"))
+        getattr(self, "trace", []).append((name, worked))
+        return result
+
+    def reflect(self):
+        """End of a turn: if it struggled and then made it, or did a long job, remind the model (with the next
+        message, no extra call) to keep what it learned. Skipped when it already saved something."""
+        trace, self.trace = getattr(self, "trace", []), []
+        if remote() and (REMOTE.hub.origin or "").startswith(("peer:", "dev:")):
+            return
+        names = [n for n, _ in trace]
+        if {"save_skill", "save_lesson"} & set(names):
+            return
+        oks = [w for n, w in trace if n not in ("remember", "forget", "use_skill")]
+        first_fail = next((i for i, w in enumerate(oks) if not w), None)
+        if first_fail is not None and any(oks[first_fail + 1:]):
+            self.notes.append("Self-check: in your last task something failed and then you found what works. "
+                              "If that is worth knowing next time, save it with save_lesson first.")
+        elif len(oks) >= 3 and all(oks[-2:]):
+            self.notes.append("Self-check: your last task took several steps and worked. If it may come up again, "
+                              "save it with save_skill first.")
 
     def path(self, p):
         p = Path(os.path.expanduser(p or "."))
@@ -4336,6 +4550,111 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
         memory_save(keep)
         tool_line("Forget", f"'{text}' · {len(facts) - len(keep)} removed", mark="✧", style=ACCENT2)
         return f"Removed {len(facts) - len(keep)} fact(s)."
+
+    # -- self-learning --
+    def tool_save_skill(self, name, when, steps):
+        steps = [steps] if isinstance(steps, str) else [str(x).strip() for x in steps or [] if str(x).strip()]
+        name = str(name).strip()[:60]
+        if not name or not steps:
+            return "Error: a skill needs a name and at least one step."
+        skills = skills_load()
+        old = next((s for s in skills if s["name"].lower() == name.lower()), None)
+        entry = {"name": name, "when": str(when).strip()[:200], "steps": steps[:20],
+                 "os": "windows" if IS_WIN else "linux", "date": datetime.now().strftime("%Y-%m-%d"),
+                 "uses": old.get("uses", 0) if old else 0}
+        skills = [s for s in skills if s is not old] + [entry]
+        _json_save(SKILLS_FILE, skills[-MAX_SKILLS:])
+        tool_line("Skill", f"{name} · {plural(len(steps), 'step')}" + (" · updated" if old else ""), mark="✦",
+                  style=ACCENT)
+        return f"Skill '{name}' {'updated' if old else 'saved'}."
+
+    def tool_save_lesson(self, mistake, fix):
+        mistake, fix = str(mistake).strip()[:200], str(fix).strip()[:200]
+        if not mistake or not fix:
+            return "Error: a lesson needs both the mistake and the fix."
+        osname = "windows" if IS_WIN else "linux"
+        lessons = [x for x in lessons_load() if not (x["mistake"].lower() == mistake.lower() and x.get("os") == osname)]
+        lessons.append({"mistake": mistake, "fix": fix, "os": osname, "date": datetime.now().strftime("%Y-%m-%d")})
+        _json_save(LESSONS_FILE, lessons[-MAX_LESSONS:])
+        tool_line("Lesson", f"{mistake[:50]} → {fix[:50]}", mark="✦", style=ACCENT2)
+        return "Lesson saved."
+
+    def tool_use_skill(self, name):
+        skills = skills_load()
+        s = next((x for x in skills if x["name"].lower() == name.lower()), None) or \
+            next((x for x in skills_match(name, limit=1)), None)
+        if not s:
+            return "No such skill. Known: " + ", ".join(x["name"] for x in skills) if skills else "No skills yet."
+        s["uses"] = s.get("uses", 0) + 1
+        _json_save(SKILLS_FILE, skills)
+        tool_line("Skill", s["name"], mark="◆", style=ACCENT)
+        return f"Skill '{s['name']}' (use when: {s.get('when', '')}). Steps that worked:\n" + "\n".join(
+            f"{i}. {st}" for i, st in enumerate(s["steps"], 1))
+
+    def skills_menu(self):
+        skills, lessons = skills_load(), lessons_load()
+        if skills or lessons:
+            g = Table.grid(padding=(0, 2))
+            g.add_column(style=ACCENT, no_wrap=True)
+            g.add_column()
+            g.add_column(style=FAINT, no_wrap=True)
+            for s in skills:
+                g.add_row("skill", Text.assemble(s["name"], ("  " + s.get("when", "")[:50], FAINT)),
+                          f"{plural(len(s['steps']), 'step')} · used {s.get('uses', 0)}×")
+            for x in lessons:
+                g.add_row(Text("lesson", style=ACCENT2), f"{x['mistake'][:45]} → {x['fix'][:45]}", x.get("date", ""))
+            console.print(g)
+        else:
+            tool_out("nothing yet — it saves a skill after a multi-step task that worked, and a lesson after a "
+                     "mistake it fixed")
+        c = choose(["Show a skill's steps", "Delete a skill", "Delete a lesson", "Forget all of it", "Close"],
+                   title=f"Skills · {plural(len(skills), 'skill')} · {plural(len(lessons), 'lesson')}")
+        if c == 0 and skills:
+            i = choose([s["name"] for s in skills], title="Which skill?")
+            if i is not None:
+                for n, st in enumerate(skills[i]["steps"], 1):
+                    console.print(Text.assemble((f"  {n}. ", ACCENT), st))
+        elif c == 1 and skills:
+            i = choose([s["name"] for s in skills], title="Delete which skill?")
+            if i is not None:
+                _json_save(SKILLS_FILE, skills[:i] + skills[i + 1:])
+                tool_line("Skill", f"{skills[i]['name']} · deleted", mark="✧", style=ACCENT2)
+        elif c == 2 and lessons:
+            i = choose([f"{x['mistake'][:40]} → {x['fix'][:30]}" for x in lessons], title="Delete which lesson?")
+            if i is not None:
+                _json_save(LESSONS_FILE, lessons[:i] + lessons[i + 1:])
+                tool_line("Lesson", "deleted", mark="✧", style=ACCENT2)
+        elif c == 3 and (skills or lessons):
+            if choose(["Yes, forget all skills and lessons", "No"], title="Forget everything it learned?") == 0:
+                _json_save(SKILLS_FILE, [])
+                _json_save(LESSONS_FILE, [])
+                tool_line("Skills", "cleared", mark="✧", style=ACCENT2)
+
+    # -- web --
+    def tool_web_search(self, query):
+        tool_line("Search", query, mark="⌕")
+        try:
+            with Thinking("Searching"):
+                results = web_search(query)
+        except (OSError, ValueError) as e:
+            tool_out(f"search failed: {e}", style=WARN)
+            return f"Error: search failed ({e}). Offline? Try read_url on a site you know instead."
+        if not results:
+            tool_out("no results")
+            return "No results (or the search engine refused). Rephrase, or read_url a known site."
+        tool_out("\n".join(f"{t[:46]}  {urllib.parse.urlparse(u).hostname or ''}" for t, u, _ in results[:4]))
+        return "\n\n".join(f"{t}\n{u}\n{sn}" for t, u, sn in results)
+
+    def tool_read_url(self, url):
+        try:
+            with Thinking("Reading"):
+                title, text = read_url(url)
+        except (OSError, ValueError) as e:
+            tool_line("Read", f"{url[:70]} · {getattr(e, 'code', '') or type(e).__name__}", mark="✗", style="red")
+            hint = " This site blocks automated readers: use the search snippets or another result."                 if getattr(e, "code", 0) in (401, 403, 429) else ""
+            return f"Error: could not read {url}: {e}.{hint}"
+        tool_line("Read", f"{title[:60] or url[:60]}  ({len(text) // 1000} k chars)", mark="↗")
+        return (f"{title}\n\n" if title else "") + text[:12000] + ("\n[… page cut]" if len(text) > 12000 else "")
 
     def memory_menu(self):
         facts = memory_load()
@@ -4753,6 +5072,8 @@ GPIO uses BCM numbering. Remind about a resistor for LEDs (220-330 ohm) and that
             save_config(self.cfg)
             tool_line("speak", "replies are read aloud (offline voice)" if self.cfg["speak"] else "off", mark="♪",
                       style=ACCENT)
+        elif cmd == "skills":
+            self.skills_menu()
         elif cmd == "learn":
             n = len(learned())
             c = choose(["Quiz me (5 questions)", "Show my cheatsheet", "Open the cheatsheet file"],
@@ -4997,6 +5318,12 @@ class Hub:
             facts = memory_load()
             say("\n".join(f"- {f['text']}" for f in facts) if facts else
                 "Nothing remembered yet. Tell it things like \"my LED is on GPIO17\".")
+        elif cmd == "skills":
+            sk, ls = skills_load(), lessons_load()
+            say("\n".join([f"- **{x['name']}** — {x.get('when', '')}" for x in sk] +
+                          [f"- lesson: {x['mistake']} → {x['fix']}" for x in ls]) or
+                "Nothing learned yet: it saves a skill after a multi-step task that worked, and a lesson after a "
+                "mistake it fixed.")
         elif cmd == "learn":
             items = sorted(learned(), key=lambda i: -i.get("count", 1))[:30]
             say("```\n" + "\n".join(f"{i['cmd'][:60]:<60}  # {i['why']}" for i in items) + "\n```" if items else
@@ -5033,6 +5360,7 @@ REMOTE_COMMANDS = {
     "/model": "switch model: /model <name>",
     "/memory": "what it remembers",
     "/learn": "your command cheatsheet",
+    "/skills": "what it taught itself",
     "/undo": "revert the last file change",
     "/yolo": "toggle auto-approve",
     "/reflexes": "if-then rules",

@@ -10,8 +10,9 @@ Terminal AI agent for Raspberry Pi cyberdecks. Runs on **every Pi** (Zero … 5,
 > prompt_toolkit for the terminal UI and is otherwise the same.
 
 **Does:** shell commands (each one behind a yes / always / no menu) · files with diffs and `/undo` · system
-status · opens apps, files and URLs · GPIO · Wi-Fi · voice in and out · remembers facts about your deck ·
-saves every command it runs into a cheatsheet and quizzes you on it · a web UI for your phone and a Discord bot.
+status · opens apps, files and URLs · searches and reads the web · GPIO · Wi-Fi · voice in and out · remembers
+facts about your deck · **teaches itself skills and learns from its mistakes** · saves every command it runs into a
+cheatsheet and quizzes you on it · a web UI for your phone and a Discord bot.
 
 **Brain:** any OpenAI-compatible provider: Groq (default, free key), Cerebras, Gemini, OpenRouter, Pollinations, CoArena, NVIDIA NIM, Hugging Face, Z.ai (GLM), Requesty, Mistral,
 OpenAI, DeepSeek, a [FreeLLMAPI](https://github.com/tashfeenahmed/freellmapi) router, a custom URL, or Ollama offline.
@@ -35,7 +36,8 @@ Type `/` for the menu. Ctrl+C stops a reply, Ctrl+D quits.
 | `/model` `/provider` `/key` | pick a model (folders + search) · switch provider and key |
 | `/talk` (ctrl+space, F2) `/speak` | voice input · read replies aloud (offline) |
 | `/hud` `/status` `/wifi` | live dashboard · status snapshot · scan and connect |
-| `/memory` `/learn` `/undo` | remembered facts · cheatsheet and quiz · undo the last file change *or shell command* |
+| `/memory` `/skills` `/learn` | remembered facts · skills and lessons it taught itself · cheatsheet and quiz |
+| `/undo` | undo the last file change *or shell command* |
 | `/reflexes` `/mesh` `/wiring` | if-then rules · your other decks · photo check before GPIO (below) |
 | `/devices` | calculators, Arduino / ESP32, LoRa, SMS, MQTT can ask the deck ([DEVICES.md](DEVICES.md)) |
 | `/theme` `/icons` `/fx` `/rain` | colors · language icons (emoji / Nerd Font / tags) · animations · screensaver |
@@ -43,6 +45,14 @@ Type `/` for the menu. Ctrl+C stops a reply, Ctrl+D quits.
 | `/clear` `/yolo` `/exit` | new chat · run without asking (careful) · quit |
 
 ## What makes it different
+- **It teaches itself.** When a task takes several steps and works ("connect to the hidden Wi-Fi", "set up the
+  fan on GPIO14"), it saves the recipe as a *skill*. Next time you ask anything close, the recipe is already in
+  front of it, so it does the job in one go instead of figuring it out again. When something fails and it finds
+  the fix (`vcgencmd` missing on Kali → read `/sys/class/thermal`), it saves a *lesson* and doesn't repeat the
+  mistake. All of it stays on the deck as plain JSON: no extra model calls, no embeddings. `/skills` shows and
+  edits what it learned.
+- **Looks things up.** An error it doesn't know, or something newer than the model: it searches the web
+  (DuckDuckGo, no key) and reads the pages.
 - **Undo for shell commands.** Before a command that changes things (`apt`, `rm`, `mv`, `systemctl`, `>` …) it
   copies the files the command names (up to 50 MB) and notes installed packages and service states. `/undo`
   puts them back: files from the copies, packages with `apt-get`, services with `systemctl`.
@@ -69,7 +79,7 @@ Pure standard library, no extra packages. Same agent, same permission questions,
   Scan it with a phone on the same Wi-Fi to get a plain monospace chat with a one-line status bar (cpu, temp,
   ram, net). Type `/` for the command menu, use ↑ for history, answer permission questions with `y` / `a` / `n`,
   and press Esc to stop a reply. The `?t=` part is a secret, so don't share the link.
-- **Remote commands** (web and Discord): `/status` `/models` `/model <name>` `/memory` `/learn` `/undo`
+- **Remote commands** (web and Discord): `/status` `/models` `/model <name>` `/memory` `/skills` `/learn` `/undo`
   `/yolo` `/reflexes` `/clear`.
 - **Discord bot:** `vyxlm --discord` (or `/discord`). The first run asks for a bot token
   (discord.com/developers → New Application → Bot → Reset Token) and prints an invite link. Add the bot to your
